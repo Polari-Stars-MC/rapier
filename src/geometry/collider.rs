@@ -654,7 +654,9 @@ impl Collider {
     ///
     /// Returns properties in the collider's local coordinate system.
     pub fn mass_properties(&self) -> MassProperties {
-        self.mprops.mass_properties(&*self.shape)
+        // MPS fork: 形状自带密度优先于 collider 级密度
+        self.mprops
+            .mass_properties_with_shape_density(&*self.shape, self.shape.material().density)
     }
 
     /// Returns the force threshold for contact force events.

@@ -13,8 +13,8 @@ use crate::dynamics::{
     RigidBodyType,
 };
 use crate::geometry::{
-    BoundingVolume, ColliderChanges, ColliderPair, ColliderSet, ContactData, ContactManifoldData,
-    ContactPair, SolverContact, SolverFlags,
+    BoundingVolume, Collider, ColliderChanges, ColliderPair, ColliderSet, ContactData,
+    ContactManifoldData, ContactPair, SolverContact, SolverFlags,
 };
 use crate::math::{MAX_MANIFOLD_POINTS, Real};
 use crate::pipeline::{
@@ -22,8 +22,56 @@ use crate::pipeline::{
     PairFilterContext, PhysicsHooks,
 };
 use parry::query::PersistentQueryDispatcher;
+use parry::shape::ShapeMaterial;
 use parry::utils::PoseOpt;
 use parry::utils::hashmap::HashMap;
+
+/// MPS fork：取这一侧实际生效的系数。
+///
+/// 顺序：复合形状的**子形状**材质 → 形状自己的材质 → collider 级。
+#[inline]
+fn side_coeff(
+    collider: &Collider,
+    subshape: u32,
+    pick: fn(&ShapeMaterial) -> Option<Real>,
+    fallback: Real,
+) -> Real {
+    // 注意：不能用 `collider.shape()`——那返回 `&dyn Shape`，会丢掉包装层的材质。
+    let shape = &collider.shape;
+    let own = shape.material();
+    shape
+        .as_compound()
+        .and_then(|compound| compound.shapes().get(subshape as usize))
+        .and_then(|(_, sub)| pick(sub.material()))
+        .or_else(|| pick(own))
+        .unwrap_or(fallback)
+}
+
+/// MPS fork：这个 manifold 上两个子形状的实际摩擦/弹性。
+///
+/// 逐层回落（子形状 → 形状 → collider），合成规则仍用 collider 级的规则。
+#[inline]
+fn manifold_coefficients(co1: &Collider, co2: &Collider, sub1: u32, sub2: u32) -> (Real, Real) {
+    let friction1 = side_coeff(co1, sub1, |m| m.friction, co1.material.friction);
+    let friction2 = side_coeff(co2, sub2, |m| m.friction, co2.material.friction);
+    let restitution1 = side_coeff(co1, sub1, |m| m.restitution, co1.material.restitution);
+    let restitution2 = side_coeff(co2, sub2, |m| m.restitution, co2.material.restitution);
+
+    (
+        CoefficientCombineRule::combine(
+            friction1,
+            friction2,
+            co1.material.friction_combine_rule,
+            co2.material.friction_combine_rule,
+        ),
+        CoefficientCombineRule::combine(
+            restitution1,
+            restitution2,
+            co1.material.restitution_combine_rule,
+            co2.material.restitution_combine_rule,
+        ),
+    )
+}
 
 /// Raw pointer to the per-pair solver hints, shared across parallel update workers.
 /// Safety: only sound if each thread accesses a disjoint set of hint slots.
@@ -394,19 +442,6 @@ pub(super) fn process_pair(
         };
 
         outcome = OUTCOME_FULL;
-        let friction = CoefficientCombineRule::combine(
-            co1.material.friction,
-            co2.material.friction,
-            co1.material.friction_combine_rule,
-            co2.material.friction_combine_rule,
-        );
-        let restitution = CoefficientCombineRule::combine(
-            co1.material.restitution,
-            co2.material.restitution,
-            co1.material.restitution_combine_rule,
-            co2.material.restitution_combine_rule,
-        );
-
         /*
          *
          * Handle two soft colliders.
@@ -534,6 +569,8 @@ pub(super) fn process_pair(
                 manifold.data.rigid_body1 = rb_handle1;
                 manifold.data.rigid_body2 = rb_handle2;
                 manifold.data.solver_flags = solver_flags;
+                let (friction, restitution) =
+                    manifold_coefficients(co1, co2, manifold.subshape1, manifold.subshape2);
                 manifold.data.friction = friction;
                 manifold.data.restitution = restitution;
                 manifold.data.relative_dominance =
@@ -565,6 +602,8 @@ pub(super) fn process_pair(
             manifold.data.rigid_body1 = rb_handle1;
             manifold.data.rigid_body2 = rb_handle2;
             manifold.data.solver_flags = solver_flags;
+            let (friction, restitution) =
+                manifold_coefficients(co1, co2, manifold.subshape1, manifold.subshape2);
             manifold.data.friction = friction;
             manifold.data.restitution = restitution;
             manifold.data.relative_dominance =

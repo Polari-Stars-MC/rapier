@@ -124,10 +124,23 @@ impl ColliderMassProps {
     ///
     /// If `self` is the `MassProperties` variant, then this returns the stored mass-properties.
     pub fn mass_properties(&self, shape: &dyn Shape) -> MassProperties {
+        self.mass_properties_with_shape_density(shape, None)
+    }
+
+    /// MPS fork: 计算质量属性时，形状自带的密度优先于 collider 级的 `Density`。
+    ///
+    /// `shape_density` 为 `None`（形状没设密度）时行为和上游完全一致；
+    /// 显式设置过 `Mass` / `MassProperties` 的 collider 仍然以显式值为准。
+    pub fn mass_properties_with_shape_density(
+        &self,
+        shape: &dyn Shape,
+        shape_density: Option<Real>,
+    ) -> MassProperties {
         match self {
             ColliderMassProps::Density(density) => {
-                if *density != 0.0 {
-                    shape.mass_properties(*density)
+                let density = shape_density.unwrap_or(*density);
+                if density != 0.0 {
+                    shape.mass_properties(density)
                 } else {
                     MassProperties::default()
                 }

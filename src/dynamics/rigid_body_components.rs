@@ -458,7 +458,11 @@ impl RigidBodyMassProps {
                     if let Some(co_parent) = co.parent {
                         let to_add = co
                             .mprops
-                            .mass_properties(&*co.shape)
+                            // MPS fork: 形状自带密度优先
+                            .mass_properties_with_shape_density(
+                                &*co.shape,
+                                co.shape.material().density,
+                            )
                             .transform_by(&co_parent.pos_wrt_parent);
                         self.local_mprops += to_add;
                     }
@@ -1323,7 +1327,8 @@ impl RigidBodyColliders {
         // contribute none.
         if !rb_type.is_soft_frame() {
             let mass_properties = co_mprops
-                .mass_properties(&**co_shape)
+                // MPS fork: 形状自带密度优先于 collider 级 Density。
+                .mass_properties_with_shape_density(&**co_shape, co_shape.material().density)
                 .transform_by(&co_parent.pos_wrt_parent);
             rb_mprops.local_mprops += mass_properties;
             rb_mprops.update_world_mass_properties(rb_type, &rb_pos.position);
