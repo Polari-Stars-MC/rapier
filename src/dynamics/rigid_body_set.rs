@@ -81,6 +81,24 @@ pub struct RigidBodySet {
     pub(crate) default_fixed: RigidBody,
 }
 
+/// A disjoint mutable view over a run of body slots, from
+/// [`RigidBodySet::shards_mut`].
+///
+/// Two shards of one call never name the same body, so a scheduler may run them
+/// concurrently.
+pub struct RigidBodyShard<'a> {
+    shard: crate::data::arena::ArenaShard<'a, RigidBody>,
+}
+
+impl<'a> RigidBodyShard<'a> {
+    /// Iterate over the bodies this shard covers, in slot order.
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (RigidBodyHandle, &mut RigidBody)> + '_ {
+        self.shard
+            .iter_mut()
+            .map(|(index, body)| (RigidBodyHandle(index), body))
+    }
+}
+
 impl RigidBodySet {
     /// Creates a new empty collection of rigid bodies.
     ///
@@ -465,6 +483,24 @@ impl RigidBodySet {
             modified_bodies.push_unchecked(RigidBodyHandle(h), b);
             (RigidBodyHandle(h), b)
         })
+    }
+
+    /// Split the body storage into `shards` disjoint mutable views.
+    ///
+    /// This is the primitive behind per-body parallel writes: the views never
+    /// share a body, so a scheduler can hand one view to each task and let the
+    /// tasks write concurrently, which [`Self::iter_mut`] cannot because it
+    /// borrows the whole set. The views do **not** clear or record
+    /// `modified_bodies` and do not push spatial changes, matching the
+    /// `get_mut_internal` contract used by internal pose synchronisation.
+    ///
+    /// `shards` is clamped to `1..=body slot count`.
+    pub fn shards_mut(&mut self, shards: usize) -> crate::alloc_prelude::Vec<RigidBodyShard<'_>> {
+        self.bodies
+            .shards_mut(shards)
+            .into_iter()
+            .map(|shard| RigidBodyShard { shard })
+            .collect()
     }
 
     /// Updates the positions of all colliders attached to bodies that have moved.

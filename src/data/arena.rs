@@ -714,10 +714,35 @@ impl<T> Arena<T> {
         }
     }
 
+    /// Split the arena into `shards` disjoint mutable views, in slot order.
+    ///
+    /// The views together cover every slot exactly once and never overlap, which
+    /// is the property a parallel scheduler needs: one view per task gives each
+    /// task its own `&mut` into the arena, so per-body work can run concurrently
+    /// instead of taking `iter_mut`'s whole-arena borrow.
+    ///
+    /// `shards` is clamped to `1..=len`; a single shard is the whole arena.
+    pub fn shards_mut(&mut self, shards: usize) -> Vec<ArenaShard<'_, T>> {
+        let len = self.items.len();
+        let count = shards.clamp(1, len.max(1));
+        let mut out = Vec::with_capacity(count);
+        let mut rest: &mut [Entry<T>] = &mut self.items;
+        let mut base = 0usize;
+        for index in 0..count {
+            // Even split: each shard takes its share of what is left, so the last
+            // one takes the remainder and nothing is dropped.
+            let take = (len - base) / (count - index);
+            let (head, tail) = rest.split_at_mut(take);
+            out.push(ArenaShard { slots: head, base });
+            rest = tail;
+            base += take;
+        }
+        out
+    }
+
     /// Iterate over elements of the arena and remove them.
     ///
     /// Yields pairs of `(Index, T)` items.
-    ///
     /// Order of iteration is not defined.
     ///
     /// Note: All elements are removed even if the iterator is only partially consumed or not consumed at all.
@@ -822,6 +847,36 @@ impl<T> IntoIterator for Arena<T> {
 ///     assert!(value < 100);
 /// }
 /// ```
+/// A disjoint mutable view over a contiguous run of arena slots.
+///
+/// Produced by [`Arena::shards_mut`]. Two shards from one call never share a
+/// slot, so a scheduler may run them concurrently; each shard yields mutable
+/// access to the occupied slots it covers, in slot order.
+#[cfg(feature = "alloc")]
+pub struct ArenaShard<'a, T> {
+    slots: &'a mut [Entry<T>],
+    /// Index of `slots[0]` in the parent arena, used to rebuild `Index` values.
+    base: usize,
+}
+
+#[cfg(feature = "alloc")]
+impl<'a, T> ArenaShard<'a, T> {
+    /// Iterate over the occupied slots of this shard.
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (Index, &mut T)> + '_ {
+        let base = self.base;
+        self.slots
+            .iter_mut()
+            .enumerate()
+            .filter_map(move |(offset, entry)| match entry {
+                Entry::Occupied { generation, value } => Some((
+                    Index::from_raw_parts((base + offset) as u32, *generation),
+                    value,
+                )),
+                Entry::Free { .. } => None,
+            })
+    }
+}
+
 #[cfg(feature = "alloc")]
 #[derive(Clone, Debug)]
 pub struct IntoIter<T> {
