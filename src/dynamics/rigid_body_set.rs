@@ -91,6 +91,21 @@ pub struct RigidBodyShard<'a> {
 }
 
 impl<'a> RigidBodyShard<'a> {
+    /// Slot range this shard covers, in body-arena indices.
+    pub fn slot_range(&self) -> core::ops::Range<usize> {
+        self.shard.slot_range()
+    }
+
+    /// Mutable access to one body of this shard, by handle.
+    ///
+    /// `None` when the body is not part of this shard, which is exactly the
+    /// check a per-shard force law needs: it receives handles from the whole
+    /// world and writes only the ones its shard owns.
+    pub fn get_mut(&mut self, handle: RigidBodyHandle) -> Option<&mut RigidBody> {
+        let (index, generation) = handle.into_raw_parts();
+        self.shard.get_mut(index, generation)
+    }
+
     /// Iterate over the bodies this shard covers, in slot order.
     pub fn iter_mut(&mut self) -> impl Iterator<Item = (RigidBodyHandle, &mut RigidBody)> + '_ {
         self.shard

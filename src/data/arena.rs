@@ -875,6 +875,26 @@ impl<'a, T> ArenaShard<'a, T> {
                 Entry::Free { .. } => None,
             })
     }
+
+    /// Slot range this shard covers, as `base..base + len`.
+    pub fn slot_range(&self) -> core::ops::Range<usize> {
+        self.base..self.base + self.slots.len()
+    }
+
+    /// Mutable access to one slot of this shard, by absolute arena index.
+    ///
+    /// Returns `None` when the index is outside the shard, the slot is free, or
+    /// the generation does not match. The lookup is O(1), which is what lets a
+    /// force law receive a handle, range-check it against the shard it is
+    /// running on, and still write through the shard's own borrow.
+    pub fn get_mut(&mut self, index: impl Into<u32>, generation: u32) -> Option<&mut T> {
+        let index = index.into() as usize;
+        let offset = index.checked_sub(self.base)?;
+        match self.slots.get_mut(offset) {
+            Some(Entry::Occupied { generation: slot, value }) if *slot == generation => Some(value),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(feature = "alloc")]
