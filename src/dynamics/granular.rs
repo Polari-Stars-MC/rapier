@@ -312,7 +312,7 @@ mod tests {
         // Semi-implicit Euler under constant gravity: x(t) = ½ g t² + ½ g·dt·t
         // (an O(dt) drift vs the analytic ½ g t²). With dt = 1/60 and t = 1 s
         // the drift is ≈ 0.082, so assert within 0.1.
-        let expected = 0.5 * (-9.81) * 1.0_f64 * 1.0;
+        let expected: Real = 0.5 * (-9.81) * 1.0 * 1.0;
         assert!(
             (p.pos.y - expected).abs() < 0.1,
             "free-fall y={} expected≈{}",

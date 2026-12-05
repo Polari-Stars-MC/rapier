@@ -21,7 +21,7 @@ use crate::dynamics::{
     RigidBodyBuilder, RigidBodySet,
 };
 use crate::geometry::{ColliderBuilder, ColliderSet, DefaultBroadPhase, NarrowPhase};
-use crate::math::Vector;
+use crate::math::{Real, Vector};
 use crate::pipeline::PhysicsPipeline;
 use parry::math::IVector;
 
@@ -43,7 +43,7 @@ fn issue_993_voxel_block() -> Vec<IVector> {
 /// `[i, i+1]`). Returns true when `p` is strictly inside that box, inset by the ball
 /// radius so "inside" means the ball's center got past the surface rather than merely
 /// touching it.
-fn is_inside_block(p: Vector, inset: f64) -> bool {
+fn is_inside_block(p: Vector, inset: Real) -> bool {
     let lo = 5.0 + inset;
     let hi = 8.0 - inset;
     p.x > lo && p.x < hi && p.y > lo && p.y < hi && p.z > lo && p.z < hi

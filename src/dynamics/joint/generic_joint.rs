@@ -961,10 +961,11 @@ mod joint_query_force_tests {
     use crate::dynamics::joint::{GenericJoint, JointAxesMask, JointAxis, MotorModel};
     use crate::dynamics::{ImpulseJointSet, IslandManager, MultibodyJointSet, RigidBodySet};
     use crate::geometry::{ColliderSet, NarrowPhase};
-    use crate::math::{AngVector, Vector, rotation_from_angle};
+    use crate::math::{AngVector, Real, Vector, rotation_from_angle};
     use crate::prelude::{
         CCDSolver, DefaultBroadPhase, IntegrationParameters, PhysicsPipeline, RigidBodyBuilder,
     };
+    use core::f64::consts::FRAC_PI_2;
 
     /// Issue #457: `set_motor_force` must configure a force-based motor (not a position/spring one).
     #[test]
@@ -1010,7 +1011,7 @@ mod joint_query_force_tests {
 
         // Now rotate body2 by 90掳 about Y and step once so its pose is committed.
         bodies[b2].set_rotation(
-            rotation_from_angle(AngVector::new(0.0, std::f64::consts::FRAC_PI_2, 0.0)),
+            rotation_from_angle(AngVector::new(0.0, FRAC_PI_2 as Real, 0.0)),
             true,
         );
         pipeline.step(
@@ -1030,7 +1031,7 @@ mod joint_query_force_tests {
         );
         let ang = joint.angles(&bodies[b1], &bodies[b2]);
         // The relative rotation about Y should be ~ +pi/2.
-        approx::assert_relative_eq!(ang.y, std::f64::consts::FRAC_PI_2, epsilon = 1.0e-6);
+        approx::assert_relative_eq!(ang.y, FRAC_PI_2 as Real, epsilon = 1.0e-6);
     }
 }
 

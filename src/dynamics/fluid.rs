@@ -20,13 +20,18 @@
 //!   are implemented locally in `f64` (reusing `crate::math::Vector`/`Real`),
 //!   so the fork stays self-contained — it does **not** depend on `mps-formula`
 //!   (which keeps its own SPH formula layer for the mps-core estimation FFI).
-//! * Neighbour search is naive O(n²) in Phase 0 (small scale, bit-identical);
-//!   a spatial hash arrives in a later phase.
+//! * Neighbour search is naive O(n²) in the reference implementation, and a
+//!   spill-free uniform grid in the pipeline (see
+//!   [`particle_pipeline::grid`](crate::dynamics::particle_pipeline::grid)).
 //!
 //! Phase 0 = data structures + SPH force model + integrator + tests. Later
 //! phases wire `FluidWorld` into `PhysicsWorld` and add rigid-body coupling.
 
 use crate::alloc_prelude::Vec;
+use crate::dynamics::particle_pipeline::{
+    ForceFieldSet, GpuConfig, GpuMode, ParticleBackend, ParticlePipeline, ParticleStats,
+    PipelineLimits, SoaParticles, StepOptions, StepParams,
+};
 use crate::math::{Real, Vector};
 
 /// A single SPH fluid particle.
@@ -94,12 +99,58 @@ impl Default for FluidParams {
 }
 
 /// A cloud of `FluidParticle`s sharing one set of [`FluidParams`].
+///
+/// # Execution model
+///
+/// A fluid runs on the [`particle_pipeline`] — SoA storage, 4/8-wide SIMD kernels,
+/// a push/pop-parallel pair stage, persistent force fields and a one-dimensional
+/// (cell-ordered) streaming layout. The pipeline picks its backend once, on the
+/// first step:
+///
+/// * a usable GPU (Vulkan/DX12/Metal/GL through wgpu) runs the pair stage on the
+///   device,
+/// * anything else (no GPU, unsupported driver, the `gpu` cargo feature disabled,
+///   [`GpuMode::Off`], [`RAPIER_GPU`](crate::dynamics::particle_pipeline::GPU_DISABLE_ENV))
+///   runs the CPU implementation,
+/// * a device that fails *during* the run demotes the fluid to the CPU for the
+///   rest of its life instead of failing the simulation.
+///
+/// [`particle_pipeline`]: crate::dynamics::particle_pipeline
 #[derive(Clone, Debug)]
 pub struct FluidWorld {
     /// Particles. Index into this `Vec` is the particle id.
     pub particles: Vec<FluidParticle>,
     /// Shared SPH parameters.
     pub params: FluidParams,
+    /// Execution settings of the particle pipeline (stack mode, SIMD, GPU policy).
+    pub pipeline_settings: ParticleSettings,
+    /// The heterogeneous pipeline (SoA buffers, grid, pair list, GPU device).
+    pub(crate) pipeline: ParticlePipeline,
+}
+
+/// Execution settings of one [`FluidWorld`].
+///
+/// The GPU policy is read once, when the fluid steps for the first time, and is
+/// consulted again on every step so the permanent switches
+/// ([`disable_gpu_globally`], [`FluidWorld::disable_gpu`]) apply immediately.
+#[derive(Clone, Debug, Default)]
+pub struct ParticleSettings {
+    /// GPU policy, adapter ranking, particle threshold, precision policy.
+    pub gpu: GpuConfig,
+    /// Per-step kernel options (stack traversal mode, SIMD, parallelism).
+    pub options: StepOptions,
+    /// Structural limits (cells, pairs, particles).
+    pub limits: PipelineLimits,
+}
+
+impl ParticleSettings {
+    /// Settings that never touch a GPU.
+    pub fn cpu_only() -> Self {
+        Self {
+            gpu: GpuConfig::cpu_only(),
+            ..Self::default()
+        }
+    }
 }
 
 impl FluidWorld {
@@ -108,6 +159,8 @@ impl FluidWorld {
         Self {
             particles: Vec::new(),
             params,
+            pipeline_settings: ParticleSettings::default(),
+            pipeline: ParticlePipeline::new(),
         }
     }
 
@@ -121,6 +174,66 @@ impl FluidWorld {
         self.particles.is_empty()
     }
 
+    /// Replaces the execution settings (GPU policy, stack mode, limits).
+    ///
+    /// The GPU policy is resolved on the next step, so switching to
+    /// [`ParticleSettings::cpu_only`] releases the device.
+    pub fn set_pipeline_settings(&mut self, settings: ParticleSettings) {
+        self.pipeline.gpu = settings.gpu;
+        self.pipeline.options = settings.options;
+        self.pipeline.limits = settings.limits;
+        if !self.pipeline.gpu.gpu_allowed() {
+            self.pipeline.disable_gpu();
+        }
+        self.pipeline_settings = settings;
+    }
+
+    /// Permanently disable GPU compute for this fluid (releases the device now).
+    ///
+    /// This is the per-fluid switch; [`disable_gpu_globally`] is the process-wide
+    /// one and [`RAPIER_GPU`](crate::dynamics::particle_pipeline::GPU_DISABLE_ENV)
+    /// is the environment-level one. All three latch: there is no re-enable.
+    pub fn disable_gpu(&mut self) {
+        self.pipeline_settings.gpu.mode = GpuMode::Off;
+        self.pipeline.gpu.mode = GpuMode::Off;
+        self.pipeline.disable_gpu();
+    }
+
+    /// Where the last step ran (GPU identity, or the CPU and why it is not on a GPU).
+    pub fn backend(&self) -> &ParticleBackend {
+        self.pipeline.backend()
+    }
+
+    /// `true` when the last step ran on a GPU.
+    pub fn is_gpu(&self) -> bool {
+        self.pipeline.backend().is_gpu()
+    }
+
+    /// Statistics of the last step (particles, pairs, stack pushes/pops, backend).
+    pub fn stats(&self) -> ParticleStats {
+        self.pipeline.stats()
+    }
+
+    /// The persistent force fields acting on this fluid (gravity-like fields,
+    /// wind, vortices, attractors, drag).
+    pub fn fields(&self) -> &ForceFieldSet {
+        &self.pipeline.fields
+    }
+
+    /// The persistent force fields, mutably (register/remove fields).
+    pub fn fields_mut(&mut self) -> &mut ForceFieldSet {
+        &mut self.pipeline.fields
+    }
+
+    /// The SoA view of the last step (read-only).
+    ///
+    /// The pipeline keeps the cloud in structure-of-arrays form between steps; this
+    /// gives access to the per-attribute arrays, the cell-ordered mirror and the
+    /// one-dimensional stream view.
+    pub fn soa(&self) -> &SoaParticles {
+        self.pipeline.cloud()
+    }
+
     /// Appends a particle, returning its index.
     pub fn add_particle(&mut self, pos: Vector, vel: Vector, mass: Real) -> usize {
         let i = self.particles.len();
@@ -129,6 +242,12 @@ impl FluidWorld {
     }
 
     /// SPH Poly6 kernel `W(r, h)` — used for density estimation.
+    ///
+    /// Kept as the documentation-grade reference of the kernel the pipeline
+    /// vectorises ([`SphKernels::poly6`]); the step itself does not call it.
+    ///
+    /// [`SphKernels::poly6`]: crate::dynamics::particle_pipeline::simd::SphKernels::poly6
+    #[allow(dead_code, clippy::unnecessary_cast)]
     fn poly6(distance: Real, h: Real) -> Real {
         if distance >= h {
             return 0.0;
@@ -145,6 +264,11 @@ impl FluidWorld {
     /// SPH Spiky pressure-gradient kernel `∇W(r, h)` (points from neighbour to
     /// self, i.e. along `-r̂` scaled by the spiky slope). Returns the zero vector
     /// when `distance <= 0` or `>= h`.
+    ///
+    /// Reference implementation of [`SphKernels::spiky`], not called by the step.
+    ///
+    /// [`SphKernels::spiky`]: crate::dynamics::particle_pipeline::simd::SphKernels::spiky
+    #[allow(dead_code, clippy::unnecessary_cast)]
     fn spiky_gradient(offset: Vector, h: Real) -> Vector {
         let distance = offset.length();
         if distance <= 1e-9 || distance >= h {
@@ -156,6 +280,12 @@ impl FluidWorld {
     }
 
     /// SPH viscosity Laplacian `∇²W(r, h)`.
+    ///
+    /// Reference implementation of
+    /// [`SphKernels::viscosity_laplacian`], not called by the step.
+    ///
+    /// [`SphKernels::viscosity_laplacian`]: crate::dynamics::particle_pipeline::simd::SphKernels::viscosity_laplacian
+    #[allow(dead_code, clippy::unnecessary_cast)]
     fn viscosity_laplacian(distance: Real, h: Real) -> Real {
         if distance >= h {
             return 0.0;
@@ -165,148 +295,35 @@ impl FluidWorld {
 
     /// Advance the fluid by one timestep `dt` using semi-implicit Euler.
     ///
-    /// Per step: (1) recompute each particle's density + pressure from its
-    /// neighbours; (2) compute the SPH pressure + viscosity + gravity
-    /// acceleration; (3) integrate velocities then positions.
+    /// The step runs on the [`particle_pipeline`](crate::dynamics::particle_pipeline):
+    ///
+    /// 1. **persistent fields** — every registered [`ForceFieldSet`] entry plus
+    ///    `params.gravity` are (re)applied (they persist across steps; transient
+    ///    entries drain at the end of the step);
+    /// 2. **density / pressure** — the SPH Poly6 kernel over the neighbour pairs of
+    ///    the uniform grid, `LANES` particles at a time (explicit SIMD) on the CPU
+    ///    or on the GPU when one is available;
+    /// 3. **force** — pressure + viscosity + surface tension, pushed as canonical
+    ///    pairs and popped per particle bucket;
+    /// 4. **integration** — semi-implicit Euler, then containment of non-finite
+    ///    states.
     pub fn step(&mut self, dt: Real) {
         let n = self.particles.len();
         if n == 0 {
             return;
         }
-        // Same timestep contract as the rigid pipeline: a non-positive or
-        // non-finite dt must not integrate.
-        if !dt.is_finite() || dt <= 0.0 {
-            return;
-        }
-        let h = self.params.smoothing_radius;
-        let h2 = h * h;
-        let k = self.params.gas_constant;
-        let rho0 = self.params.rest_density;
-        let mu = self.params.viscosity;
 
-        // (1) Density + pressure for every particle.
-        for i in 0..n {
-            let pi = self.particles[i].pos;
-            let mi = self.particles[i].mass;
-            let mut density = Self::poly6(0.0, h) * mi; // self contribution
-            for j in 0..n {
-                // Skip the self term: it is already accounted for above, and
-                // `j == i` satisfies `d2 < h2` (d2 == 0), so without this the
-                // particle contributed its own kernel weight twice. Density came
-                // out as ρ_true + m·W(0), which pushed `pressure =
-                // max(k(ρ − ρ0), 0)` strictly positive even at rest density —
-                // the fluid expanded forever.
-                if i == j {
-                    continue;
-                }
-                let pj = self.particles[j].pos;
-                let mj = self.particles[j].mass;
-                let d2 = (pi - pj).length_squared();
-                if d2 < h2 {
-                    density += mj * Self::poly6(d2.sqrt(), h);
-                }
-            }
-            let density = density.max(1e-9);
-            let pressure = (k * (density - rho0)).max(0.0);
-            self.particles[i].density = density;
-            self.particles[i].pressure = pressure;
-        }
-
-        // (2) Accelerations.
-        let mut accels: Vec<Vector> = Vec::new();
-        accels.resize(n, Vector::ZERO);
-        for i in 0..n {
-            let pi = self.particles[i].pos;
-            let vi = self.particles[i].vel;
-            let rho_i = self.particles[i].density;
-            let p_i = self.particles[i].pressure;
-            let mut pressure_force = Vector::ZERO;
-            let mut viscosity_force = Vector::ZERO;
-            let mut centroid = Vector::ZERO;
-            let mut nbr = 0_usize;
-            for j in 0..n {
-                if i == j {
-                    continue;
-                }
-                let pj = self.particles[j].pos;
-                let vj = self.particles[j].vel;
-                let rho_j = self.particles[j].density;
-                let p_j = self.particles[j].pressure;
-                let rij = pi - pj; // from j to i
-                let d2 = rij.length_squared();
-                // `!(d2 < h2)` (not `d2 >= h2`): a NaN d2 must be skipped too, or one
-                // poisoned particle would contaminate every neighbour's acceleration.
-                if !(d2 < h2) {
-                    continue;
-                }
-                let (d, grad) = if d2 <= 1e-18 {
-                    // Exactly coincident pair: the spiky gradient direction is
-                    // undefined (0/0) and would be zero, so the pair would never
-                    // separate. Use a deterministic axis chosen by the (i, j) index
-                    // pair and a small nominal distance: the spiky magnitude at r≈0
-                    // is bounded (~45/(π h⁴)), and the (i,j)/(j,i) loop iterations
-                    // apply equal-and-opposite forces, conserving momentum.
-                    let axis = {
-                        #[cfg(feature = "dim3")]
-                        {
-                            match (i + j) % 3 {
-                                0 => Vector::new(1.0, 0.0, 0.0),
-                                1 => Vector::new(0.0, 1.0, 0.0),
-                                _ => Vector::new(0.0, 0.0, 1.0),
-                            }
-                        }
-                        #[cfg(feature = "dim2")]
-                        {
-                            Vector::new(1.0, 0.0)
-                        }
-                    };
-                    let dist = 1.0e-9;
-                    let diff = h - dist;
-                    let mag = 45.0 / (core::f64::consts::PI as Real * h.powi(6)) * diff * diff;
-                    (dist, -axis * mag)
-                } else {
-                    let d = d2.sqrt();
-                    (d, Self::spiky_gradient(rij, h))
-                };
-                // Pressure force (symmetrised): -Σ m_j (p_i/ρ_i² + p_j/ρ_j²) ∇W_ij
-                pressure_force +=
-                    self.particles[j].mass * (p_i / (rho_i * rho_i) + p_j / (rho_j * rho_j)) * grad;
-                // Viscosity force: μ Σ m_j (v_j − v_i)/ρ_j ∇²W_ij
-                let lap = Self::viscosity_laplacian(d, h);
-                viscosity_force += self.particles[j].mass * (vj - vi) / rho_j * lap;
-                centroid += pj;
-                nbr += 1;
-            }
-            let pressure_accel = -pressure_force; // force already carries the -grad sign
-            let viscosity_accel = mu * viscosity_force;
-            let mut a = pressure_accel + viscosity_accel + self.params.gravity;
-            if self.params.surface_tension > 0.0 && nbr > 0 {
-                centroid /= nbr as Real;
-                // Pull toward neighbour centroid (cohesion).
-                a += self.params.surface_tension * (centroid - pi);
-            }
-            accels[i] = a;
-        }
-
-        // (3) Semi-implicit Euler.
-        for i in 0..n {
-            let a = accels[i];
-            let p = &mut self.particles[i];
-            p.vel += a * dt;
-            p.pos += p.vel * dt;
-        }
-
-        // Containment (mirrors the rigid pipeline's Quarantine): a non-finite
-        // particle state must not persist — neutralize it. With the NaN skip in the
-        // force loop above, a poisoned particle only degrades itself.
-        for p in &mut self.particles {
-            if !p.vel.is_finite() {
-                p.vel = Vector::ZERO;
-            }
-            if !p.pos.is_finite() {
-                p.pos = Vector::ZERO;
-            }
-        }
+        // Keep the pipeline settings in sync with the public field, so a user who
+        // assigned `FluidWorld::pipeline_settings` directly gets them honoured.
+        self.pipeline.gpu = self.pipeline_settings.gpu;
+        self.pipeline.options = self.pipeline_settings.options;
+        self.pipeline.limits = self.pipeline_settings.limits;
+        let step = StepParams {
+            dt,
+            gravity: self.params.gravity,
+        };
+        let params = self.params;
+        self.pipeline.step(&mut self.particles, &params, step);
     }
 }
 
@@ -338,7 +355,7 @@ mod tests {
         // Semi-implicit Euler under constant gravity: x(t) = ½ g t² + ½ g·dt·t
         // (an O(dt) drift vs the analytic ½ g t²). With dt = 1/60 and t = 1 s the
         // drift is ≈ 0.082, so we assert within 0.1 and that it falls monotonically.
-        let expected = 0.5 * (-9.81) * 1.0_f64 * 1.0;
+        let expected = 0.5 * (-9.81) * 1.0 * 1.0;
         assert!(
             (p.pos.y - expected).abs() < 0.1,
             "free-fall y={} expected≈{}",
@@ -395,6 +412,195 @@ mod tests {
         for (pa, pb) in a.particles.iter().zip(b.particles.iter()) {
             assert_eq!(pa.pos, pb.pos, "positions bit-identical across runs");
             assert_eq!(pa.vel, pb.vel, "velocities bit-identical across runs");
+        }
+    }
+
+    /// A small block of fluid: enough particles for the pair stage to matter.
+    fn block(n: usize) -> FluidWorld {
+        let mut fw = FluidWorld::new(params());
+        let side = (n as Real).cbrt().ceil().max(1.0) as usize;
+        for i in 0..n {
+            let x = (i % side) as Real * 0.4;
+            let y = ((i / side) % side) as Real * 0.4;
+            let z = (i / (side * side)) as Real * 0.4;
+            fw.add_particle(Vector::new(x, y, z), Vector::ZERO, 1.0);
+        }
+        fw
+    }
+
+    #[test]
+    fn gpu_and_cpu_fluid_steps_agree() {
+        let settings = ParticleSettings {
+            gpu: GpuConfig {
+                // The device kernels are `f32`; accept that in this (possibly `f64`)
+                // build, and let even a small cloud go to the device.
+                allow_f32_on_f64: true,
+                min_particles_for_gpu: 0,
+                ..GpuConfig::default()
+            },
+            ..ParticleSettings::default()
+        };
+
+        let n = 64;
+        let dt = 1.0 / 120.0;
+        let mut cpu = block(n);
+        cpu.set_pipeline_settings(ParticleSettings::cpu_only());
+        let mut gpu = block(n);
+        gpu.set_pipeline_settings(settings);
+
+        for _ in 0..10 {
+            cpu.step(dt);
+            gpu.step(dt);
+        }
+
+        if !gpu.is_gpu() {
+            // No adapter on this machine: the pipeline must still have run, on the
+            // CPU, and produced bit-identical results.
+            log::info!(
+                "no gpu adapter available: the fluid ran on the cpu ({})",
+                gpu.backend()
+            );
+            for (a, b) in cpu.particles.iter().zip(gpu.particles.iter()) {
+                assert_eq!(a.pos, b.pos);
+                assert_eq!(a.vel, b.vel);
+            }
+            return;
+        }
+
+        let tolerance = 1.0e-3;
+        for (a, b) in cpu.particles.iter().zip(gpu.particles.iter()) {
+            let scale = a.pos.length().max(1.0);
+            assert!(
+                (a.pos - b.pos).length() <= tolerance * scale,
+                "position drift: cpu {:?} vs gpu {:?}",
+                a.pos,
+                b.pos
+            );
+            assert!(
+                (a.vel - b.vel).length() <= tolerance * a.vel.length().max(1.0),
+                "velocity drift: cpu {:?} vs gpu {:?}",
+                a.vel,
+                b.vel
+            );
+        }
+    }
+
+    #[test]
+    fn disabling_the_gpu_latches_the_cpu_backend() {
+        let mut fw = block(16);
+        fw.set_pipeline_settings(ParticleSettings {
+            gpu: GpuConfig {
+                allow_f32_on_f64: true,
+                min_particles_for_gpu: 0,
+                ..GpuConfig::default()
+            },
+            ..ParticleSettings::default()
+        });
+        fw.step(1.0 / 60.0);
+        fw.disable_gpu();
+        assert!(
+            !fw.is_gpu(),
+            "a disabled fluid must not report a gpu backend"
+        );
+        assert_eq!(
+            fw.backend().cpu_reason(),
+            Some(&crate::dynamics::particle_pipeline::GpuUnavailable::Disabled),
+            "the reason must be the permanent switch, not a device failure"
+        );
+        // And it stays on the CPU: the switch latches.
+        fw.step(1.0 / 60.0);
+        assert!(!fw.is_gpu());
+        assert!(!fw.pipeline_settings.gpu.gpu_allowed());
+    }
+
+    /// Per-step timings of the three CPU/GPU configurations on a lattice.
+    ///
+    /// Ignored by default (it is a benchmark, not a test): run it with
+    ///
+    /// ```text
+    /// cargo test -p rapier3d-f64 --features "gpu parallel" --lib \
+    ///     bench_backends -- --ignored --nocapture
+    /// ```
+    ///
+    /// to see the backend this machine actually picks, and whether the device is
+    /// worth it at a given cloud size.
+    #[test]
+    #[ignore = "manual benchmark: prints per-step timings of every backend"]
+    fn bench_backends() {
+        fn lattice(side: usize, h: Real, mass: Real) -> FluidWorld {
+            let mut p = params();
+            p.smoothing_radius = h;
+            p.rest_density = 320.0;
+            p.gas_constant = 200.0;
+            p.viscosity = 0.05;
+            let mut fw = FluidWorld::new(p);
+            let spacing = h * 0.5;
+            for i in 0..side {
+                for j in 0..side {
+                    for k in 0..side {
+                        fw.add_particle(
+                            Vector::new(
+                                i as Real * spacing,
+                                j as Real * spacing,
+                                k as Real * spacing,
+                            ),
+                            Vector::ZERO,
+                            mass,
+                        );
+                    }
+                }
+            }
+            fw
+        }
+
+        let dt = 1.0 / 120.0;
+        for &side in &[16usize, 24] {
+            let n = side * side * side;
+            for mode in 0..3 {
+                let mut fw = lattice(side, 0.3, 1.0);
+                let settings = match mode {
+                    0 => ParticleSettings::cpu_only(),
+                    1 => ParticleSettings {
+                        options: StepOptions {
+                            cpu_parallel: false,
+                            ..StepOptions::default()
+                        },
+                        ..ParticleSettings::cpu_only()
+                    },
+                    _ => ParticleSettings {
+                        gpu: GpuConfig {
+                            allow_f32_on_f64: true,
+                            min_particles_for_gpu: 0,
+                            ..GpuConfig::default()
+                        },
+                        ..ParticleSettings::default()
+                    },
+                };
+                fw.set_pipeline_settings(settings);
+                // Warm-up (device creation, first dispatch, allocation growth).
+                for _ in 0..3 {
+                    fw.step(dt);
+                }
+                let steps = if n > 50_000 { 5 } else { 20 };
+                let started = std::time::Instant::now();
+                for _ in 0..steps {
+                    fw.step(dt);
+                }
+                let per_step = started.elapsed().as_secs_f64() / steps as f64;
+                let stats = fw.stats();
+                std::println!(
+                    "n={:6} {:<44} {:9.3} ms/step  pairs={:9}  cells={:5}",
+                    n,
+                    match mode {
+                        0 => alloc::format!("cpu parallel ({} workers)", stats.lanes),
+                        1 => alloc::format!("cpu serial"),
+                        _ => alloc::format!("{}", fw.backend()),
+                    },
+                    per_step * 1.0e3,
+                    stats.pairs,
+                    stats.cells,
+                );
+            }
         }
     }
 }

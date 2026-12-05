@@ -67,6 +67,9 @@ pub struct MultibodyJoint {
 
 impl MultibodyJoint {
     /// Creates a new multibody joint from its description.
+    // `SpatialVector` is an array in the 3D build and a vector type in 2D, so the
+    // conversion is a no-op in one of them.
+    #[allow(clippy::useless_conversion)]
     pub fn new(data: GenericJoint, kinematic: bool) -> Self {
         Self {
             data,
@@ -76,7 +79,10 @@ impl MultibodyJoint {
             spring_stiffness: Default::default(),
             spring_ref: Default::default(),
             spring_damping: Default::default(),
-            spring_max_force: [Real::MAX; SPATIAL_DIM],
+            // `SpatialVector` is a glam vector in 3D and an nalgebra vector in 2D;
+            // both convert from the array form, the only spelling that satisfies the
+            // four crate variants.
+            spring_max_force: [Real::MAX; SPATIAL_DIM].into(),
         }
     }
 

@@ -346,7 +346,7 @@ pub fn disable_collision_between_specific_colliders() {
     assert!(
         narrow_phase
             .contact_pair(collider_1_handle, collider_2_handle)
-            .is_some_and(|pair| pair.manifolds.len() == 1),
+            .is_some_and(|pair| pair.manifolds().len() == 1),
         "Contact should exist before disabling."
     );
     assert!(
@@ -381,7 +381,7 @@ pub fn disable_collision_between_specific_colliders() {
         assert!(
             narrow_phase
                 .contact_pair(collider_1_handle, collider_2_handle)
-                .is_none_or(|pair| pair.manifolds.is_empty()),
+                .is_none_or(|pair| pair.manifolds().is_empty()),
             "Disabled contact pair must not produce manifolds."
         );
     }
@@ -410,7 +410,7 @@ pub fn disable_collision_between_specific_colliders() {
     assert!(
         narrow_phase
             .contact_pair(collider_1_handle, collider_2_handle)
-            .is_some_and(|pair| pair.manifolds.len() == 1),
+            .is_some_and(|pair| pair.manifolds().len() == 1),
         "Contact should be recreated after re-enabling."
     );
 }

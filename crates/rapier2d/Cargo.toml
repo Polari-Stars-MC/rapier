@@ -19,7 +19,7 @@ maintenance = { status = "actively-developed" }
 [lints]
 clippy = { needless_lifetimes = "allow" }
 rust.unexpected_cfgs = { level = "warn", check-cfg = [
-    'cfg(feature, values("dim3", "f64", "std", "alloc"))',
+    'cfg(feature, values("dim3", "f64", "std", "alloc", "bytemuck", "gpu"))',
     'cfg(target_arch, values("spirv"))',
 ] }
 
@@ -80,6 +80,10 @@ enhanced-determinism = ["simba/libm_force", "parry2d/enhanced-determinism"]
 debug-render = []
 profiler = ["dep:web-time"] # Enables the internal profiler.
 bytemuck = ["dep:bytemuck"]
+# The GPU backend of the particle (fluid) pipeline. Fluids are 3D-only, so in the
+# 2D crates this feature enables nothing: it only keeps a workspace-wide
+# `--features gpu` (and the symmetry with the 3D crates) working.
+gpu = ["std"]
 
 # Feature used for debugging only.
 debug-disable-legitimate-fe-exceptions = []

@@ -103,6 +103,19 @@ web-time = "1.1"
 rayon = "1"
 serde = { version = "1", default-features = false, features = ["derive"] }
 
+# GPU compute for the particle pipeline (`gpu` feature). wgpu is the WebGPU
+# implementation, so one binary reaches Vulkan, DX12, Metal and GL devices: every
+# backend is compiled in, and the one a machine actually has is picked at run time.
+wgpu = { version = "29.0", default-features = false, features = [
+    "std",
+    "dx12",
+    "metal",
+    "gles",
+    "vulkan",
+    "wgsl",
+] }
+pollster = "0.4"
+
 # Testbed / rendering / tooling
 rand = "0.10"
 rand_pcg = "0.10"

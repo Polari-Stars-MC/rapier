@@ -1,3 +1,43 @@
+## Unreleased
+
+### Added
+
+- SPH fluids: `FluidWorld` (position/velocity/mass particles with Poly6 density, Spiky
+  pressure, viscosity and surface tension), attachable to a `PhysicsWorld` through
+  `PhysicsWorld::insert_fluid`, stepped with the rest of the simulation.
+- A data-oriented particle pipeline under `src/dynamics/particle_pipeline/`: a
+  structure-of-arrays cloud, a spill-free uniform grid with 27-cell neighbourhoods and
+  CSR neighbor lists, and an explicit 4/8-wide SIMD path (scalar fallback). The scalar,
+  SIMD and parallel paths are bit-identical for any thread count.
+- Push/pop parallel passes (`parallel` feature): the neighbor search, density and force
+  passes are claimed from a shared work queue and run on a persistent rayon pool, so
+  every pass writes only its own slots and the result never depends on scheduling.
+- GPU backend behind the new `gpu` feature: the density and force kernels run in WGSL on
+  any wgpu backend (Vulkan, DX12, Metal, GL/GLES), i.e. on NVIDIA, AMD, Intel, Apple,
+  Qualcomm and ARM GPUs. Adapters are ranked discrete > integrated > virtual > software;
+  `GpuConfig` exposes the backend preference, vendor/class filters, the minimum cloud size
+  worth a device round-trip, and an `f32`-kernels-in-`f64`-build opt-in.
+  In the 2D crates the `gpu` feature is accepted but enables nothing (fluids are 3D-only).
+- The GPU is used only when it is available: a missing adapter, a driver failure, a
+  precision mismatch or a device fault during a step permanently demotes the fluid to the
+  CPU (reported by `FluidWorld::backend()`), and a cloud under the threshold runs on the
+  CPU without ever touching a device.
+- Permanently disabling GPU compute: `FluidWorld::disable_gpu`,
+  `PhysicsWorld::disable_fluid_gpu`, `GpuConfig::cpu_only`, `GpuMode::Off`, the
+  `RAPIER_GPU=0` environment variable and the process-wide `disable_gpu_globally()` all
+  set a one-way latch that prevents any adapter enumeration or device creation.
+- `RAPIER_PIPELINE_TRACE` and `RAPIER_GPU_TRACE` log per-stage timing breakdowns.
+
+### Fixed
+
+- `rapier2d` did not compile (`MultibodyJoint::new` built its `spring_max_force` from
+  an array, which only converts implicitly in one of the four crate variants).
+- The `f32` test builds did not compile: `f64` literals in the granular free-fall,
+  multibody joint, collider EPA, voxel-ball and staged-pipeline tests, `ContactPair::manifolds` used as a
+  field, and two 3D-only test modules (`convex_decomposition`, cylinder EPA) that were
+  not gated on `dim3`. The scalar/SIMD force comparison now tolerates the ULP-level
+  difference an `f32` build may introduce by fusing multiply-adds.
+
 ## v0.36.1 (4 October 2026)
 
 ### Added

@@ -1767,7 +1767,9 @@ impl From<ColliderBuilder> for Collider {
     }
 }
 
-#[cfg(test)]
+// Convex decomposition (and the EPA cylinder test below) exercise 3D shapes: they
+// have no 2D counterpart to assert on.
+#[cfg(all(test, feature = "dim3"))]
 mod decomposition_tests {
     use super::*;
     use parry::shape::TypedShape;
@@ -1833,11 +1835,11 @@ mod decomposition_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "dim3"))]
 mod cylinder_epa_tests {
     use super::*;
-    use glamx::glam::{DQuat, DVec3};
-    use parry::math::Pose;
+    use crate::math::rotation_from_angle;
+    use parry::math::{AngVector, Pose, Rotation, Vector};
     use parry::query::{Contact, DefaultQueryDispatcher, QueryDispatcher};
     use parry::shape::{Cuboid, Cylinder};
 
@@ -1861,10 +1863,13 @@ mod cylinder_epa_tests {
         let cylinder = Cylinder::new(0.5, 0.5);
 
         // Floor slab tilted by 0.2 rad about Z, matching the issue's floor rotation.
-        let floor_rot = DQuat::from_axis_angle(DVec3::Z, 0.2);
-        let floor_pose = Pose::from_parts(DVec3::ZERO, floor_rot);
+        // `Rotation`/`Vector` are the `Real`-precision types, so this test compiles in
+        // both the `f32` and `f64` crates.
+        let floor_rot = rotation_from_angle(AngVector::new(0.0, 0.0, 0.2));
+        let floor_pose = Pose::from_parts(Vector::ZERO, floor_rot);
         // Cylinder sits just above the slab top, axis vertical (+Y), centered at x = 0.
-        let cyl_pose = Pose::from_parts(DVec3::new(0.0, 0.1 + 0.5 + 1e-3, 0.0), DQuat::IDENTITY);
+        let cyl_pose =
+            Pose::from_parts(Vector::new(0.0, 0.1 + 0.5 + 1e-3, 0.0), Rotation::IDENTITY);
 
         // pos12 = cylinder relative to floor.
         let pos12 = cyl_pose * floor_pose.inverse();

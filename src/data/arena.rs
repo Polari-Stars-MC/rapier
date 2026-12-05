@@ -897,6 +897,7 @@ impl<'a, T> ArenaShard<'a, T> {
     }
 }
 
+/// Owning iterator over the values of an [`Arena`], in insertion order.
 #[cfg(feature = "alloc")]
 #[derive(Clone, Debug)]
 pub struct IntoIter<T> {

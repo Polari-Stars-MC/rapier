@@ -1,10 +1,12 @@
 use crate::alloc_prelude::*;
+#[cfg(all(feature = "alloc", feature = "std", feature = "dim3"))]
+use crate::dynamics::fluid::FluidWorld;
 use crate::dynamics::{
     CCDSolver, GenericJoint, ImpulseJoint, ImpulseJointHandle, ImpulseJointSet,
     IntegrationParameters, IslandManager, Multibody, MultibodyJointHandle, MultibodyJointSet,
     MultibodyLink, MultibodyLinkId, RigidBody, RigidBodyHandle, RigidBodySet, SoftBindingError,
     SoftBody, SoftBodyBuilder, SoftBodyHandle, SoftBodySet, SoftBodyTearEvent, SoftClusterRemoval,
-    SoftMeshBinding, fluid::FluidWorld,
+    SoftMeshBinding,
 };
 use crate::geometry::{
     BroadPhaseBvh, Collider, ColliderHandle, ColliderSet, ContactPair, DefaultBroadPhase,
@@ -97,6 +99,7 @@ pub struct PhysicsWorld {
     /// rigid-body pipeline, mirroring `soft_bodies` (Phase 0 of the fluid
     /// roadmap; rigid-body coupling arrives later).
     #[cfg_attr(feature = "serde-serialize", serde(skip))]
+    #[cfg(all(feature = "alloc", feature = "std", feature = "dim3"))]
     pub fluids: Vec<FluidWorld>,
 }
 
@@ -116,6 +119,7 @@ impl Default for PhysicsWorld {
             multibody_joints: MultibodyJointSet::new(),
             soft_bodies: SoftBodySet::new(),
             ccd_solver: CCDSolver::new(),
+            #[cfg(all(feature = "alloc", feature = "std", feature = "dim3"))]
             fluids: Vec::new(),
         }
     }
@@ -174,9 +178,16 @@ impl PhysicsWorld {
         );
         // Phase 0 (fluid SPH): advance every fluid particle cloud independently,
         // after the rigid-body pipeline. No rigid coupling yet.
-        let dt = self.integration_parameters.dt;
-        for fluid in &mut self.fluids {
-            fluid.step(dt);
+        //
+        // Each fluid resolves its own backend (CPU SIMD/parallel, or a GPU when the
+        // build has the `gpu` feature and the machine has an adapter), so a world
+        // can mix both across its fluids.
+        #[cfg(all(feature = "alloc", feature = "std", feature = "dim3"))]
+        {
+            let dt = self.integration_parameters.dt;
+            for fluid in &mut self.fluids {
+                fluid.step(dt);
+            }
         }
     }
 
@@ -450,6 +461,34 @@ impl PhysicsWorld {
     pub fn insert_soft_body(&mut self, soft_body: SoftBodyBuilder) -> SoftBodyHandle {
         self.soft_bodies
             .insert(soft_body, &mut self.bodies, &mut self.colliders)
+    }
+
+    // ── Fluids ──────────────────────────────────────────────────────────
+
+    /// Insert an SPH fluid cloud and return its index in [`Self::fluids`].
+    ///
+    /// [`Self::step`] advances every fluid after the rigid-body pipeline, each on
+    /// its own backend (SoA + SIMD on the CPU, or the wgpu kernels when the build
+    /// has the `gpu` feature and the machine has an adapter). Configure that per
+    /// fluid with [`FluidWorld::set_pipeline_settings`]; use
+    /// [`Self::disable_fluid_gpu`] to force every fluid of this world onto the CPU.
+    #[cfg(all(feature = "alloc", feature = "std", feature = "dim3"))]
+    pub fn insert_fluid(&mut self, fluid: FluidWorld) -> usize {
+        self.fluids.push(fluid);
+        self.fluids.len() - 1
+    }
+
+    /// Permanently disable GPU compute for every fluid of this world.
+    ///
+    /// The latch also applies to fluids inserted afterwards, because the whole
+    /// process stops allowing GPU compute (see
+    /// [`disable_gpu_globally`](crate::dynamics::particle_pipeline::disable_gpu_globally)):
+    /// there is deliberately no counterpart to re-enable it.
+    #[cfg(all(feature = "alloc", feature = "std", feature = "dim3"))]
+    pub fn disable_fluid_gpu(&mut self) {
+        for fluid in &mut self.fluids {
+            fluid.disable_gpu();
+        }
     }
 
     /// Inserts a collider holding a soft body's deformable collision mesh, bound to the cluster

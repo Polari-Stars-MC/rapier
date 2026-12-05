@@ -45,13 +45,22 @@ pub use self::force_containers::*;
 
 // Fluid-body (SPH) support — Phase 0 foundation. Independent of the SoA SIMD
 // solver boundary (roadmap history lives in the project's planning docs).
-#[cfg(feature = "alloc")]
+//
+// The step itself runs on the heterogeneous particle pipeline below, whose SoA
+// layout, 4/8-wide kernels and GPU backend are three-dimensional, so the fluid
+// layer follows it.
+#[cfg(all(feature = "alloc", feature = "std", feature = "dim3"))]
 pub mod fluid;
+
+// Heterogeneous particle pipeline: SoA storage, 4/8-wide SIMD kernels, push/pop
+// parallel pair stage, persistent force fields, one-dimensional streaming layout,
+// and a wgpu backend with an automatic CPU fallback (`gpu` feature).
+#[cfg(all(feature = "alloc", feature = "std", feature = "dim3"))]
+pub mod particle_pipeline;
 
 // Granular-body (DEM) support — Phase 0 foundation. Same scaffolding as
 // `fluid.rs` (particle cloud, naive O(n²) neighbours, semi-implicit Euler)
 // with a spring-damper + Coulomb-friction contact model.
-#[cfg(feature = "alloc")]
 #[cfg(all(feature = "alloc", feature = "dim3"))]
 pub mod granular;
 

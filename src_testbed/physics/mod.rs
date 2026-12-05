@@ -48,6 +48,9 @@ pub fn restore_world(world: &mut PhysicsWorld, snapshot: &PhysicsSnapshot) -> us
         multibody_joints,
         soft_bodies,
         ccd_solver: _,
+        // Fluid clouds are workspace state and never part of a snapshot, so a
+        // restore leaves the world's `fluids` untouched.
+        ..
     } = restored;
     world.gravity = gravity;
     world.integration_parameters = integration_parameters;
