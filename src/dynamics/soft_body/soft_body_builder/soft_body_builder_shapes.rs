@@ -24,6 +24,7 @@ impl SoftBodyBuilder {
     pub fn new(positions: Vec<Vector>) -> Self {
         Self {
             positions,
+            rest_positions: Vec::new(),
             masses: Vec::new(),
             particle_mass: 1.0,
             pinned: Vec::new(),
@@ -32,9 +33,18 @@ impl SoftBodyBuilder {
             tension_only_edges: Vec::new(),
             edge_softness: Vec::new(),
             edge_tear_resistance: Vec::new(),
+            edge_rest_lengths: Vec::new(),
+            edge_impulses: Vec::new(),
+            edge_stresses: Vec::new(),
             #[cfg(feature = "dim3")]
             dihedrals: Vec::new(),
+            #[cfg(feature = "dim3")]
+            dihedral_rest_angles: Vec::new(),
+            velocities: Vec::new(),
+            forces: Vec::new(),
+            damaged: Vec::new(),
             cells: Vec::new(),
+            cell_plastic_stretches: Vec::new(),
             surface: Vec::new(),
             material: SoftBodyMaterial::default(),
             cell_model: SoftBodyCellModel::default(),

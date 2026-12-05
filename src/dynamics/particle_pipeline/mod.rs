@@ -51,7 +51,10 @@ pub mod stack;
 
 use core::fmt;
 use core::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+#[cfg(any(feature = "gpu", feature = "parallel"))]
+use std::sync::Arc;
+#[cfg(feature = "gpu")]
+use std::sync::Mutex;
 
 use crate::alloc_prelude::*;
 use crate::math::{Real, Vector};

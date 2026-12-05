@@ -4,7 +4,7 @@
 use crate::alloc_prelude::*;
 #[cfg(feature = "dim3")]
 use crate::dynamics::SoftBodyDihedral;
-use crate::dynamics::{SoftBody, SoftBodyCellModel, SoftBodyEdge, SoftBodyMaterial};
+use crate::dynamics::{SoftBody, SoftBodyCell, SoftBodyCellModel, SoftBodyEdge, SoftBodyMaterial};
 use crate::math::{DIM, Matrix, Real, Vector};
 #[cfg(not(feature = "std"))]
 #[allow(unused_imports)]
@@ -137,6 +137,15 @@ impl SoftBody {
             && self.cell_model != SoftBodyCellModel::Volume
             && !self.cells.is_empty();
         let edges_flow = self.material.edge_plastic_yield > 0.0 && !self.edges.is_empty();
+        self.refit_rest_positions(cells_flow, edges_flow)
+    }
+
+    /// [`Self::fit_rest_positions`] over the elements that are flowed *by state* rather than by what
+    /// the material would flow: `cells_flow` when some cell carries a permanent stretch,
+    /// `edges_flow` when some edge's rest length is away from the rest pose's. A body rebuilt from a
+    /// flowed state has a flowed rest shape whether or not its material would still flow today, so
+    /// the yields are the caller's business here.
+    pub(crate) fn refit_rest_positions(&mut self, cells_flow: bool, edges_flow: bool) -> bool {
         if !cells_flow && !edges_flow {
             return true;
         }
@@ -261,5 +270,35 @@ impl SoftBody {
         }
         self.rest_fit_pending = false;
         self.modified = true;
+    }
+}
+
+impl SoftBodyCell {
+    /// Sets the permanent stretch this cell has taken, re-deriving its rest shape from `rest0` (its
+    /// particles in the initial rest pose, positively oriented): the rest edge matrix becomes
+    /// `plastic_stretch * Dm₀`, exactly as the flow rule leaves it. Ignores a stretch that is not
+    /// finite or would collapse the cell, and returns whether it was applied.
+    pub(crate) fn apply_plastic_stretch(
+        &mut self,
+        plastic_stretch: Matrix,
+        rest0: &[Vector; DIM + 1],
+    ) -> bool {
+        if !plastic_stretch.is_finite() {
+            return false;
+        }
+        let dm = plastic_stretch * SoftBody::cell_edge_matrix(*rest0);
+        let determinant = dm.determinant();
+        if !determinant.is_finite() || determinant.abs() <= Real::EPSILON {
+            return false;
+        }
+        let factorial = if DIM == 2 { 2.0 } else { 6.0 };
+        let volume = determinant / factorial;
+        if volume.abs() <= Real::EPSILON {
+            return false;
+        }
+        self.inv_rest_matrix = dm.inverse();
+        self.rest_volume = volume;
+        self.plastic_stretch = plastic_stretch;
+        true
     }
 }

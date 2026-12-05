@@ -69,9 +69,11 @@ pub use self::strain::{
 
 use crate::alloc_prelude::*;
 #[cfg(feature = "gpu")]
+use crate::dynamics::particle_pipeline::GpuConfig;
+#[cfg(feature = "gpu")]
 use crate::dynamics::particle_pipeline::GpuInfo;
 use crate::dynamics::particle_pipeline::soa::SoaVec;
-use crate::dynamics::particle_pipeline::{GpuConfig, GpuMode, GpuUnavailable};
+use crate::dynamics::particle_pipeline::{GpuMode, GpuUnavailable};
 use crate::dynamics::rigid_pipeline::{ForceCancelConfig, ForceCancelStats, WorkEngine};
 use crate::dynamics::{SoftBodyHandle, SoftBodySet};
 use crate::math::{Real, Vector};

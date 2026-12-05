@@ -56,6 +56,23 @@ impl SoftBody {
             .get(body)
             .map(|rb| rb.position().inverse_transform_point(particle.position))
             .unwrap_or(particle.position);
+        self.attach_particle_at_local(i, body, local_anchor);
+    }
+
+    /// Attaches the `i`-th particle to `body` with the anchor at `local_anchor`, in the body's local
+    /// frame, instead of at the particle's current position.
+    ///
+    /// This is how an attachment is restored as it was: the anchor of an existing attachment is
+    /// [`SoftParticleAttachment::local_anchor`], and a particle whose position has moved since (a
+    /// body rebuilt from disk, a body that sagged) attaches where it was attached, not where it
+    /// happens to be. For an offset in world space rather than in the body's frame, see
+    /// [`Self::attach_particle_with_offset`].
+    pub fn attach_particle_at_local(
+        &mut self,
+        i: usize,
+        body: RigidBodyHandle,
+        local_anchor: Vector,
+    ) {
         self.attachments.push(SoftParticleAttachment {
             particle: i as u32,
             body,
@@ -64,6 +81,29 @@ impl SoftBody {
         });
         self.attachments_modified = true;
         self.modified = true;
+    }
+
+    /// Attaches the `i`-th particle to `body` with its anchor `offset` away from the particle's
+    /// current position, `offset` being in world space: the particle is attached where it *was*
+    /// (`position - offset`), not where it is now.
+    ///
+    /// The counterpart of [`Self::attach_particle`] for a body that reaches the attachment point
+    /// some distance from it — the sag of a body reloaded in its deformed pose, a particle that
+    /// must hold a point it is not at.
+    pub fn attach_particle_with_offset(
+        &mut self,
+        i: usize,
+        body: RigidBodyHandle,
+        bodies: &RigidBodySet,
+        offset: Vector,
+    ) {
+        let particle = &self.particles[i];
+        let anchor = particle.position - offset;
+        let local_anchor = bodies
+            .get(body)
+            .map(|rb| rb.position().inverse_transform_point(anchor))
+            .unwrap_or(anchor);
+        self.attach_particle_at_local(i, body, local_anchor);
     }
 
     /// Detaches the `i`-th particle from every rigid body it was attached to with

@@ -3,7 +3,7 @@
 use crate::alloc_prelude::*;
 use crate::dynamics::SpringCoefficients;
 use crate::geometry::ColliderBuilder;
-use crate::math::{DIM, Real, Vector};
+use crate::math::{DIM, Matrix, Real, Vector};
 use parry::utils::hashmap::HashMap;
 #[cfg(not(feature = "std"))]
 #[allow(unused_imports)]
@@ -45,6 +45,85 @@ impl SoftBodyBuilder {
     /// Sets per-particle masses.
     pub fn masses(mut self, masses: Vec<Real>) -> Self {
         self.masses = masses;
+        self
+    }
+
+    /*
+     * The state of a body that is not at rest (see [`SoftBodyBuilder`]).
+     */
+
+    /// Sets the pose the body was created in (world space, one per particle): what its elements
+    /// measure their rest lengths, angles and volumes against, and what the material pulls back
+    /// toward. Empty (the default) makes it [`Self::positions`], i.e. a body built at rest.
+    ///
+    /// Together with [`Self::edge_rest_lengths`], this is how a body is rebuilt in a deformed
+    /// state: `positions` is where the particles are *now*, `rest_positions` is the shape they were
+    /// created in.
+    pub fn rest_positions(mut self, rest_positions: Vec<Vector>) -> Self {
+        self.rest_positions = rest_positions;
+        self
+    }
+
+    /// Sets the rest lengths the edges have now (the concatenation of `edges` then `bend_edges`;
+    /// empty: their length in [`Self::rest_positions`]). An entry that differs from the rest pose's
+    /// length gives the edge that much permanent set (plastic strain).
+    pub fn edge_rest_lengths(mut self, rest_lengths: impl IntoIterator<Item = Real>) -> Self {
+        self.edge_rest_lengths = rest_lengths.into_iter().collect();
+        self
+    }
+
+    /// Sets the warm-start impulse of every edge (same order as [`Self::edge_rest_lengths`]; empty:
+    /// zero).
+    pub fn edge_impulses(mut self, impulses: impl IntoIterator<Item = Real>) -> Self {
+        self.edge_impulses = impulses.into_iter().collect();
+        self
+    }
+
+    /// Sets the smoothed tear load of every edge, `0.0` slack to `1.0` tearing (same order as
+    /// [`Self::edge_rest_lengths`]; empty: zero). Restores where an edge was in its tear history,
+    /// so a body reloaded near its tear threshold tears where it would have.
+    pub fn edge_stresses(mut self, stresses: impl IntoIterator<Item = Real>) -> Self {
+        self.edge_stresses = stresses.into_iter().collect();
+        self
+    }
+
+    /// Sets the rest angles the dihedrals have now, in radians (one per dihedral; empty: their
+    /// angle in [`Self::rest_positions`]). The bending counterpart of
+    /// [`Self::edge_rest_lengths`]: a bend the material took plastically.
+    #[cfg(feature = "dim3")]
+    pub fn dihedral_rest_angles(mut self, angles: impl IntoIterator<Item = Real>) -> Self {
+        self.dihedral_rest_angles = angles.into_iter().collect();
+        self
+    }
+
+    /// Sets the velocities of the particles (empty: zero), so a body is rebuilt moving at the speed
+    /// it was removed at.
+    pub fn particle_velocities(mut self, velocities: impl IntoIterator<Item = Vector>) -> Self {
+        self.velocities = velocities.into_iter().collect();
+        self
+    }
+
+    /// Sets the persistent user force of every particle, as set by
+    /// [`crate::dynamics::SoftBody::add_particle_force`] (empty: zero).
+    pub fn particle_forces(mut self, forces: impl IntoIterator<Item = Vector>) -> Self {
+        self.forces = forces.into_iter().collect();
+        self
+    }
+
+    /// Marks particles as damaged, as [`crate::dynamics::SoftBody::set_particle_damaged`] would
+    /// (empty: none). A flag per particle; extra entries are ignored.
+    pub fn damaged_particles(mut self, damaged: Vec<bool>) -> Self {
+        self.damaged = damaged;
+        self
+    }
+
+    /// Sets the permanent stretch (plastic flow) the cells have taken, one per cell (empty: none).
+    ///
+    /// A cell's rest shape is its initial rest shape stretched by this matrix. A body reloaded
+    /// mid-plastic-flow needs it: without it, the cells treat the deformed shape they are in as
+    /// their rest shape and the body stops springing back.
+    pub fn cell_plastic_stretches(mut self, stretches: Vec<Matrix>) -> Self {
+        self.cell_plastic_stretches = stretches;
         self
     }
 
@@ -141,8 +220,61 @@ impl SoftBodyBuilder {
                 .iter()
                 .map(|&(i, r)| (remap_other(i), r)),
         );
-        let _ = other_bends;
+        // The state of both sides, in the appended order. A list either covers its whole piece or
+        // is empty (the build's convention): a list covering one piece alone would describe the
+        // other piece wrong, so it is dropped rather than carried over.
         let shift = |v: &[u32]| -> Vec<u32> { v.iter().map(|&i| i + offset).collect() };
+        let (se, sb) = (self_edges as usize, self_bends as usize);
+        let (oe, ob) = (other_edges as usize, other_bends as usize);
+        let concat_edges = |a: &[Real], b: &[Real]| -> Vec<Real> {
+            if a.len() != se + sb || b.len() != oe + ob {
+                return Vec::new();
+            }
+            let mut out = Vec::with_capacity(se + sb + oe + ob);
+            // Structural edges first, then the bending ones: the build's edge order.
+            out.extend_from_slice(&a[..se]);
+            out.extend_from_slice(&b[..oe]);
+            out.extend_from_slice(&a[se..]);
+            out.extend_from_slice(&b[oe..]);
+            out
+        };
+        let (n_self, n_other) = (self.positions.len(), other.positions.len());
+        self.edge_rest_lengths = concat_edges(&self.edge_rest_lengths, &other.edge_rest_lengths);
+        self.edge_impulses = concat_edges(&self.edge_impulses, &other.edge_impulses);
+        self.edge_stresses = concat_edges(&self.edge_stresses, &other.edge_stresses);
+        // The rest pose stays empty (the build reads `positions`) unless a side has one, and then a
+        // side without one contributes its own positions: that side is at rest.
+        if !self.rest_positions.is_empty() || !other.rest_positions.is_empty() {
+            let mine = if self.rest_positions.len() == n_self {
+                core::mem::take(&mut self.rest_positions)
+            } else {
+                self.positions.clone()
+            };
+            let theirs = if other.rest_positions.len() == n_other {
+                other.rest_positions.clone()
+            } else {
+                other.positions.clone()
+            };
+            self.rest_positions = concat_per_particle(&mine, &theirs, n_self, n_other);
+        }
+        self.velocities = concat_per_particle(&self.velocities, &other.velocities, n_self, n_other);
+        self.forces = concat_per_particle(&self.forces, &other.forces, n_self, n_other);
+        self.damaged = concat_per_particle(&self.damaged, &other.damaged, n_self, n_other);
+        self.cell_plastic_stretches = concat_per_particle(
+            &self.cell_plastic_stretches,
+            &other.cell_plastic_stretches,
+            self.cells.len(),
+            other.cells.len(),
+        );
+        #[cfg(feature = "dim3")]
+        {
+            self.dihedral_rest_angles = concat_per_particle(
+                &self.dihedral_rest_angles,
+                &other.dihedral_rest_angles,
+                self.dihedrals.len(),
+                other.dihedrals.len(),
+            );
+        }
         self.positions.extend_from_slice(&other.positions);
         self.pinned.extend(shift(&other.pinned));
         self.edges
@@ -200,6 +332,11 @@ impl SoftBodyBuilder {
     pub fn translated(mut self, translation: Vector) -> Self {
         for position in &mut self.positions {
             *position += translation;
+        }
+        if !self.rest_positions.is_empty() {
+            for position in &mut self.rest_positions {
+                *position += translation;
+            }
         }
         if let Some((vertices, _)) = &mut self.skin {
             for vertex in vertices {
@@ -480,4 +617,17 @@ impl SoftBodyBuilder {
             })
             .collect()
     }
+}
+
+/// Concatenates a per-particle (or per-cell, per-dihedral) state list of two builders being
+/// appended, or drops it when one side does not cover its own elements
+/// (see [`SoftBodyBuilder::append`]).
+fn concat_per_particle<T: Copy>(a: &[T], b: &[T], n_a: usize, n_b: usize) -> Vec<T> {
+    if a.len() != n_a || b.len() != n_b {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(n_a + n_b);
+    out.extend_from_slice(a);
+    out.extend_from_slice(b);
+    out
 }

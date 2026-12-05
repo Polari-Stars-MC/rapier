@@ -21,6 +21,15 @@ use super::soft_body_builder_mesh_helpers::{
     cell_boundary, surface_element_cells, surface_is_closed,
 };
 
+/// One entry of a per-particle state list, `Vector::ZERO` for a particle the list does not cover
+/// (or whose entry is not finite).
+fn state_vector(list: &[Vector], i: usize) -> Vector {
+    match list.get(i) {
+        Some(v) if v.is_finite() => *v,
+        _ => Vector::ZERO,
+    }
+}
+
 impl SoftBodyBuilder {
     /*
      * Build.
@@ -54,16 +63,44 @@ impl SoftBodyBuilder {
             }
         }
 
+        // The pose the body was created in: where the particles are belongs to `positions`, what
+        // the elements measure their rest shape from belongs to `rest_positions`.
+        let rest_pose: &[Vector] = if self.rest_positions.len() == num_particles
+            && self.rest_positions.iter().all(|p| p.is_finite())
+        {
+            &self.rest_positions
+        } else {
+            &self.positions
+        };
+
         // Rest center of mass and rest positions.
         let mut rest_com = Vector::ZERO;
         let mut total_mass = 0.0;
-        for (p, m) in self.positions.iter().zip(masses.iter()) {
+        for (p, m) in rest_pose.iter().zip(masses.iter()) {
             rest_com += *p * *m;
             total_mass += *m;
         }
         if total_mass > 0.0 {
             rest_com /= total_mass;
         }
+
+        // Per-particle state: a list that does not have one entry per particle is ignored, like the
+        // masses (the state of the other particles is then at rest).
+        let velocities: &[Vector] = if self.velocities.len() == num_particles {
+            &self.velocities
+        } else {
+            &[]
+        };
+        let forces: &[Vector] = if self.forces.len() == num_particles {
+            &self.forces
+        } else {
+            &[]
+        };
+        let damaged: &[bool] = if self.damaged.len() == num_particles {
+            &self.damaged
+        } else {
+            &[]
+        };
 
         let particles: Vec<SoftBodyParticle> = self
             .positions
@@ -73,32 +110,33 @@ impl SoftBodyBuilder {
             .enumerate()
             .map(|(i, ((p, m), pinned))| SoftBodyParticle {
                 position: *p,
-                velocity: Vector::ZERO,
-                rest_position: *p - rest_com,
-                initial_rest_position: *p - rest_com,
+                velocity: state_vector(velocities, i),
+                rest_position: rest_pose[i] - rest_com,
+                initial_rest_position: rest_pose[i] - rest_com,
                 mass: *m,
                 inv_mass: if *pinned { 0.0 } else { crate::utils::inv(*m) },
-                force: Vector::ZERO,
+                force: state_vector(forces, i),
                 next_position: None,
-                damaged: false,
+                damaged: damaged.get(i).copied().unwrap_or(false),
                 on_surface: false,
                 split_root: i as u32,
             })
             .collect();
-        let pos = |i: u32| self.positions[i as usize];
 
-        // Cells: positive orientation, rest matrices. Drop cells referencing
-        // out-of-bounds particle indices (would panic on `pos(vertices[k])`).
+        // Cells: positive orientation, rest matrices. Drop cells referencing out-of-bounds particle
+        // indices (would panic on `rest_pose[vertices[k]]`). The rest shape is the cell in the rest
+        // pose, flowed by whatever plastic stretch the cell has taken.
         let mut cells = Vec::with_capacity(self.cells.len());
-        for c in &self.cells {
+        for (index, c) in self.cells.iter().enumerate() {
             if c.iter().any(|&k| k as usize >= num_particles) {
                 continue;
             }
             let mut vertices = *c;
-            let mut x: [Vector; DIM + 1] = core::array::from_fn(|k| pos(vertices[k]));
+            let mut x: [Vector; DIM + 1] =
+                core::array::from_fn(|k| rest_pose[vertices[k] as usize]);
             if SoftBody::cell_volume(x) < 0.0 {
                 vertices.swap(1, 2);
-                x = core::array::from_fn(|k| pos(vertices[k]));
+                x = core::array::from_fn(|k| rest_pose[vertices[k] as usize]);
             }
             let rest_volume = SoftBody::cell_volume(x);
             let edge_matrix = SoftBody::cell_edge_matrix(x);
@@ -107,7 +145,7 @@ impl SoftBodyBuilder {
             } else {
                 Matrix::ZERO
             };
-            cells.push(SoftBodyCell {
+            let mut cell = SoftBodyCell {
                 vertices,
                 rest_volume,
                 inv_rest_matrix,
@@ -119,7 +157,11 @@ impl SoftBodyBuilder {
                 color: 0,
                 torn: false,
                 stress: 0.0,
-            });
+            };
+            if let Some(stretch) = self.cell_plastic_stretches.get(index).copied() {
+                cell.apply_plastic_stretch(stretch, &x);
+            }
+            cells.push(cell);
         }
 
         // Surface: given, or the boundary of the cells. Drop surface primitives with
@@ -174,7 +216,8 @@ impl SoftBodyBuilder {
             .iter()
             .map(|(vertices, kind)| SoftBodyEdge {
                 vertices: *vertices,
-                rest_length: (pos(vertices[0]) - pos(vertices[1])).length(),
+                rest_length: (rest_pose[vertices[0] as usize] - rest_pose[vertices[1] as usize])
+                    .length(),
                 kind: *kind,
                 tension_only: false,
                 softness: None,
@@ -187,6 +230,28 @@ impl SoftBodyBuilder {
                 stress: 0.0,
             })
             .collect();
+        // The elastic and plastic state the edges have now: a rest length away from the rest pose's
+        // is a permanent set, which is what keeps a body built crushed crushed.
+        for (i, edge) in edges.iter_mut().enumerate() {
+            if let Some(&length) = self.edge_rest_lengths.get(i)
+                && length.is_finite()
+                && length > 0.0
+                && edge.rest_length > 0.0
+            {
+                edge.plastic_strain = length / edge.rest_length - 1.0;
+                edge.rest_length = length;
+            }
+            if let Some(&impulse) = self.edge_impulses.get(i)
+                && impulse.is_finite()
+            {
+                edge.impulse = impulse;
+            }
+            if let Some(&stress) = self.edge_stresses.get(i)
+                && stress.is_finite()
+            {
+                edge.stress = stress.max(0.0);
+            }
+        }
         for &i in &self.tension_only_edges {
             if let Some(e) = edges.get_mut(i as usize) {
                 e.tension_only = true;
@@ -210,12 +275,27 @@ impl SoftBodyBuilder {
             .filter(|v| v.iter().all(|&k| (k as usize) < num_particles))
             .map(|v| SoftBodyDihedral {
                 vertices: *v,
-                rest_angle: dihedral_angle(pos(v[0]), pos(v[1]), pos(v[2]), pos(v[3])),
+                rest_angle: dihedral_angle(
+                    rest_pose[v[0] as usize],
+                    rest_pose[v[1] as usize],
+                    rest_pose[v[2] as usize],
+                    rest_pose[v[3] as usize],
+                ),
                 plastic_set: 0.0,
                 impulse: 0.0,
                 color: 0,
             })
             .collect();
+        // The rest angle a dihedral has now: a bend away from the rest pose's is a permanent set.
+        #[cfg(feature = "dim3")]
+        for (i, dihedral) in dihedrals.iter_mut().enumerate() {
+            if let Some(&angle) = self.dihedral_rest_angles.get(i)
+                && angle.is_finite()
+            {
+                dihedral.plastic_set = angle - dihedral.rest_angle;
+                dihedral.rest_angle = angle;
+            }
+        }
 
         let (num_colors, has_overflow_color) = soft_body_coloring::assign_colors(
             num_particles,
@@ -235,6 +315,15 @@ impl SoftBodyBuilder {
                 }
             }
         }
+
+        // Whether the elements came flowed: their rest shapes are no longer the rest pose's.
+        let cells_flow = cells.iter().any(|c| c.plastic_stretch != Matrix::IDENTITY);
+        let edges_flow = edges.iter().any(|e| e.plastic_strain != 0.0);
+        #[cfg(feature = "dim3")]
+        let bends_flow = dihedrals.iter().any(|d| d.plastic_set != 0.0);
+        #[cfg(feature = "dim2")]
+        let bends_flow = false;
+        let flowed = cells_flow || edges_flow || bends_flow;
 
         let mut body = SoftBody {
             particles,
@@ -280,9 +369,27 @@ impl SoftBodyBuilder {
             pieces: Vec::new(),
             user_data: self.user_data,
         };
-        // From the builder's positions: the particles' rest positions are centered on `rest_com`.
-        body.volume_pieces = body.compute_volume_pieces(&[], pos);
+        // From the builder's rest pose: the particles' rest positions are centered on `rest_com`,
+        // and the volume each piece of material holds is the volume it held at rest — not the one
+        // the deformed pose happens to enclose.
+        let rest_pos = |i: u32| rest_pose[i as usize];
+        body.volume_pieces = body.compute_volume_pieces(&[], rest_pos);
         body.volume_preservation &= !body.volume_pieces.is_empty();
+        // A body built already flowed has a goal shape (the shape shape matching and the clusters
+        // pull toward) behind its elements' rest shapes: re-fit it now, the way the simulation
+        // does while a body flows. The fit is a Jacobi iteration that a step only advances by a few
+        // sweeps, but a build can afford to see it settle, so a rebuilt body's goal shape does not
+        // trail its elements for the first steps.
+        if flowed {
+            let mut settled = false;
+            for _ in 0..64 {
+                if body.refit_rest_positions(cells_flow, edges_flow) {
+                    settled = true;
+                    break;
+                }
+            }
+            body.rest_fit_pending = !settled;
+        }
         body
     }
 }

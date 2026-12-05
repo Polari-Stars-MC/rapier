@@ -49,6 +49,33 @@ impl SoftBody {
         self.particles.iter().map(|p| p.velocity)
     }
 
+    /// The center of mass of the rest shape, in world space: what the particles' rest positions are
+    /// relative to ([`crate::dynamics::SoftBodyParticle::rest_position`]).
+    pub fn rest_center_of_mass(&self) -> Vector {
+        self.rest_com
+    }
+
+    /// The world-space positions of the particles in the body's rest shape: the pose its elements
+    /// and cells measure their rest lengths, angles and volumes against (and the shape the
+    /// material springs back toward).
+    ///
+    /// This is what [`crate::dynamics::SoftBodyBuilder::rest_positions`] takes, so a body can be
+    /// rebuilt exactly as it is: store these with the particles' positions, and rebuild the builder
+    /// in a state that is not a rest state.
+    pub fn particle_rest_positions(&self) -> impl ExactSizeIterator<Item = Vector> + '_ {
+        self.particles
+            .iter()
+            .map(|p| self.rest_com + p.rest_position)
+    }
+
+    /// The world-space positions of the particles in the rest shape the body was *created* with,
+    /// before any plastic flow (one per particle).
+    pub fn particle_initial_rest_positions(&self) -> impl ExactSizeIterator<Item = Vector> + '_ {
+        self.particles
+            .iter()
+            .map(|p| self.rest_com + p.initial_rest_position)
+    }
+
     /// Teleports the `i`-th particle to `position` (no velocity change). For a pinned particle
     /// moving along a path, prefer [`Self::set_particle_kinematic_target`], which gives it the
     /// matching velocity so friction and contacts see the motion.

@@ -96,6 +96,26 @@
 
 ### Fixed
 
+- Soft bodies created in a state that is not a rest state: `SoftBodyBuilder` could not describe a
+  body that is not at rest, so a body crushed by a heavy object, removed while deformed and put
+  back from disk came back as if its deformed pose were its rest pose — it never sprang back.
+  The builder now takes the whole state besides the particles' positions:
+  - `rest_positions`: the pose the body was *created* in. The elements and cells read their rest
+    lengths, angles and volumes from it and the material springs back toward it, while
+    `positions` stays where the particles are now. The volume constraints' target volume and the
+    particles' rest positions (and so the shape-matching goal shape, re-fitted at build time the
+    way a flowing body's is) follow it too, instead of the deformed pose.
+  - `edge_rest_lengths` (the rest length each edge has now, i.e. its permanent set — the crimp a
+    crushed body keeps), `edge_impulses`, `edge_stresses` (the smoothed tear load, so an edge
+    stored near its threshold tears where it would have), `dihedral_rest_angles`,
+    `cell_plastic_stretches`, `particle_velocities`, `particle_forces` and `damaged_particles`.
+  - `SoftBody::rest_center_of_mass`, `particle_rest_positions` and
+    `particle_initial_rest_positions` read the rest shape back, so the state a save needs is
+    readable as well as settable; a body rebuilt from a snapshot continues the same simulation.
+  - `SoftBody::attach_particle_at_local` and `attach_particle_with_offset` anchor an attachment at
+    the point it was attached to rather than at the particle's current position, so restoring rigid
+    body attachment points no longer needs moving the particle into its rest position first.
+
 - `rapier2d` did not compile (`MultibodyJoint::new` built its `spring_max_force` from
   an array, which only converts implicitly in one of the four crate variants).
 - The `f32` test builds did not compile: `f64` literals in the granular free-fall,

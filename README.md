@@ -222,6 +222,40 @@ material below what the solver decided, and gives the same answer on any worker 
 and on the device (to `f32` rounding). `PhysicsWorld::soft_pipeline_stats()` reports
 the strain, the projection (`limit`, `limit_on_gpu`) and what 力抵消 absorbed.
 
+### Building a soft body that is not at rest
+
+A soft body is not only a shape: it carries the elastic and plastic state of its elements
+(the rest length each edge has *now*, the permanent set it took, the tear load it reached,
+its warm-start impulses), the velocities and forces of its particles, and the flowed rest
+shape of its cells. A world that streams its bodies needs all of it — a body crushed by a
+heavy object, removed while deformed, stored and put back must come back *crushed*, and
+spring back only the elastic part.
+
+```rust
+let sb = &world.soft_bodies[handle];
+SoftBodyBuilder::new(sb.particle_positions().collect())            // where the particles are now
+    .rest_positions(sb.particle_initial_rest_positions().collect()) // the pose it was created in
+    .edge_rest_lengths(sb.edges().iter().map(|e| e.rest_length))    // the crimp it took
+    .edge_impulses(sb.edges().iter().map(|e| e.impulse()))
+    .edge_stresses(sb.edges().iter().map(|e| e.stress()))
+    .particle_velocities(sb.particle_velocities().collect())
+    .edges(edges)   // ... and the topology, the material and the settings as they were
+    .cells(cells);
+```
+
+`positions` is the *current* state; `rest_positions` is the shape the elements measure
+their rest lengths, angles and volumes against and the shape the material pulls back
+toward. An edge whose `edge_rest_lengths` entry differs from its length in the rest pose
+carries that much permanent set, so the body keeps the deformation it took and recovers
+from it instead of pretending the deformed pose is its rest pose. A body rebuilt this way
+goes on simulating exactly as the body it was read from
+(`crates/rapier3d/tests/soft_body_state.rs`).
+
+Rigid-body attachment points restore the same way: `attach_particle_at_local` anchors a
+particle at the anchor it had, and `attach_particle_with_offset` at a point `offset` away
+from where the particle is now — neither needs the particle moved into its rest position
+first.
+
 ## C and C++ bindings
 
 See [`bindings/c/README.md`](bindings/c/README.md) for the C ABI, C++ ownership helpers, native build instructions,

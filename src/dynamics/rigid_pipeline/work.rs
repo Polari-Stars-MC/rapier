@@ -28,9 +28,12 @@
 //! Without the `parallel` feature [`WorkEngine::run`] walks the batches in order on
 //! the calling thread, so callers never need a second implementation.
 
+#[cfg(feature = "parallel")]
 use crate::alloc_prelude::*;
 
-use crate::dynamics::particle_pipeline::stack::{LocalStack, QUEUE_EMPTY, WorkQueue};
+#[cfg(feature = "parallel")]
+use crate::dynamics::particle_pipeline::stack::LocalStack;
+use crate::dynamics::particle_pipeline::stack::{QUEUE_EMPTY, WorkQueue};
 
 /// Push/pop distribution over dense indices, reused across steps.
 pub struct WorkEngine {
@@ -233,6 +236,8 @@ impl WorkEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(feature = "parallel"))]
+    use crate::alloc_prelude::*;
     use core::sync::atomic::{AtomicU32, Ordering};
 
     #[test]
