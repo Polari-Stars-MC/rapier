@@ -172,6 +172,56 @@ a serial walk and the parallel result is bit-identical for any worker count.
   what the pass absorbed; `ForceCancelMode::Instant` removes the absorbed part in one
   step instead of fading it.
 
+### Soft bodies: the same six optimizations
+
+Soft bodies (3D, like the rigid stages) get a pipeline of their own, wired into the
+step and **off by default**:
+
+| Optimization | Where it lives |
+| --- | --- |
+| SoA layout | `soft_pipeline::soa::SoftSoa` — `pos`/`vel`/`force`/`rest` as `SoaVec` (x, y, z, …), `mass`/`inv_mass` as `SoaScalar`, one range per body |
+| 一维化 stream | the four vectors of every particle packed into one record (`STREAM_STRIDE` Reals, `STREAM_POSITION`/`…_VELOCITY`/`…_FORCE`/`…_REST` offsets) so a pass walks a single contiguous stream |
+| Explicit SIMD 4/8-wide | `soft_pipeline::strain::evaluate` — one edge per lane (`LANES` = 4, or 8 with `simd8`), no cross-lane operation, buffers padded to the lane width |
+| Push/pop parallelism | every pass runs through `rigid_pipeline::WorkEngine`: claim a batch, push its first index, pop it back; the merge is a fixed-slot write, so the result cannot depend on the worker count |
+| Persistent forces + force computation | `soft_pipeline::forces::SoftForceRegistry`, one per body: entries classified by `ForceKind`, kept across steps, applied on top of `particle.force` for the step and taken back out afterwards |
+| GPU heterogeneity | the strain projection runs on a device when this build has `gpu`, the machine has an adapter and the edge count is past `min_edges`; the CPU reference otherwise, with no behaviour change |
+
+```rust
+use rapier3d::dynamics::soft_pipeline::SoftPipelineConfig;
+
+// Particles in SoA + the edge stream + the registries: the values the passes compute.
+world.set_soft_pipeline(SoftPipelineConfig::push_pop());
+
+// A force that lives across steps, applied to the first three particles.
+world.soft_registry_mut(handle).add(
+    ForceKind::Thrust, Persistence::Persistent, 0, 3, Vector::new(0.0, 40.0, 0.0),
+);
+
+// A strain limiter: edges stretched past 5% are folded back (Jacobi, never apart).
+world.set_soft_pipeline(SoftPipelineConfig::strain_limited(0.05));
+
+// The same limiter, on a device when one is usable.
+world.set_soft_pipeline(SoftPipelineConfig::strain_limited_on_gpu(0.05));
+
+// Permanently off, for every pipeline of the process.
+world.disable_soft_gpu();          // or RAPIER_SOFT_GPU=off / RAPIER_GPU=off
+```
+
+The **力抵消** policy is the same one the rigid bodies use, with the material's elastic
+load as the resistance: `Σ stretch · unit(a → b)` over a particle's incident edges
+(falling back to the body's last contact load). A thrust on particles the cloth holds
+in place fades; the same thrust on a free-flying body keeps its magnitude.
+
+```rust
+world.set_soft_force_cancel(ForceCancelConfig::gradual(0.5));
+```
+
+The projection is a Jacobi average of the corrections the edges ask for: it only ever
+pulls over-stretched ends *together*, so it cannot inject stretch, cannot compress the
+material below what the solver decided, and gives the same answer on any worker count
+and on the device (to `f32` rounding). `PhysicsWorld::soft_pipeline_stats()` reports
+the strain, the projection (`limit`, `limit_on_gpu`) and what 力抵消 absorbed.
+
 ## C and C++ bindings
 
 See [`bindings/c/README.md`](bindings/c/README.md) for the C ABI, C++ ownership helpers, native build instructions,

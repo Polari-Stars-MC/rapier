@@ -319,6 +319,138 @@ impl PhysicsWorld {
         self.physics_pipeline.rigid_pipeline.config().cancel
     }
 
+    // ── 软体流水线 (soft-body pipeline) ──────────────────────────────────
+
+    /// Enables (or reconfigures) the soft-body pipeline.
+    ///
+    /// It is the soft-body counterpart of [`Self::set_rigid_pipeline`]: the particles
+    /// are gathered into an SoA view and a 一维化 stream, the edges are evaluated
+    /// four/eight lanes at a time, every pass is distributed by the same push/pop
+    /// engine, and the per-particle force registries are summed and (optionally)
+    /// cancelled. [`SoftPipelineConfig::default`] runs nothing.
+    ///
+    /// ```no_run
+    /// # use rapier3d::prelude::*;
+    /// # use rapier3d::dynamics::soft_pipeline::SoftPipelineConfig;
+    /// # use rapier3d::dynamics::rigid_pipeline::ForceCancelConfig;
+    /// # let mut world = PhysicsWorld::default();
+    /// // Persistent forces on particles, with the 力抵消 policy on top.
+    /// world.set_soft_pipeline(
+    ///     SoftPipelineConfig::push_pop().with_cancel(ForceCancelConfig::gradual(1.0)),
+    /// );
+    /// ```
+    #[cfg(all(feature = "alloc", feature = "std", feature = "dim3"))]
+    pub fn set_soft_pipeline(
+        &mut self,
+        config: crate::dynamics::soft_pipeline::SoftPipelineConfig,
+    ) {
+        self.physics_pipeline.soft_pipeline.set_config(config);
+    }
+
+    /// The current soft-body pipeline configuration.
+    #[cfg(all(feature = "alloc", feature = "std", feature = "dim3"))]
+    pub fn soft_pipeline_config(&self) -> crate::dynamics::soft_pipeline::SoftPipelineConfig {
+        self.physics_pipeline.soft_pipeline.config()
+    }
+
+    /// What the last step's soft-body passes saw and did.
+    #[cfg(all(feature = "alloc", feature = "std", feature = "dim3"))]
+    pub fn soft_pipeline_stats(&self) -> crate::dynamics::soft_pipeline::SoftPipelineStats {
+        self.physics_pipeline.soft_pipeline.stats()
+    }
+
+    /// The per-particle force registries of the soft bodies.
+    #[cfg(all(feature = "alloc", feature = "std", feature = "dim3"))]
+    pub fn soft_forces(&self) -> &crate::dynamics::soft_pipeline::SoftForces {
+        self.physics_pipeline.soft_pipeline.forces()
+    }
+
+    /// The force registry of one soft body, created on first use.
+    ///
+    /// Entries are the persistent counterpart of
+    /// [`SoftBody::add_particle_force`](crate::dynamics::SoftBody::add_particle_force):
+    /// they are kept across steps, classified by
+    /// [`ForceKind`](crate::dynamics::force_containers::ForceKind), and the pipeline
+    /// applies them on top of the body's own `force` vector for the step, taking them
+    /// back out afterwards.
+    ///
+    /// ```no_run
+    /// # use rapier3d::prelude::*;
+    /// # use rapier3d::dynamics::force_containers::{ForceKind, Persistence};
+    /// # use rapier3d::dynamics::soft_pipeline::SoftPipelineConfig;
+    /// # let mut world = PhysicsWorld::default();
+    /// # let handle: SoftBodyHandle = unimplemented!();
+    /// world.set_soft_pipeline(SoftPipelineConfig::push_pop());
+    /// let particles = world.soft_bodies.get(handle).unwrap().num_particles();
+    /// world.soft_registry_mut(handle).add_body(
+    ///     ForceKind::Thrust,
+    ///     Persistence::Persistent,
+    ///     particles,
+    ///     Vector::new(0.0, 40.0, 0.0),
+    /// );
+    /// ```
+    #[cfg(all(feature = "alloc", feature = "std", feature = "dim3"))]
+    pub fn soft_registry_mut(
+        &mut self,
+        handle: crate::dynamics::SoftBodyHandle,
+    ) -> &mut crate::dynamics::soft_pipeline::SoftForceRegistry {
+        self.physics_pipeline.soft_pipeline.registry_mut(handle)
+    }
+
+    /// The force registry of one soft body, if it has one.
+    #[cfg(all(feature = "alloc", feature = "std", feature = "dim3"))]
+    pub fn soft_registry(
+        &self,
+        handle: crate::dynamics::SoftBodyHandle,
+    ) -> Option<&crate::dynamics::soft_pipeline::SoftForceRegistry> {
+        self.physics_pipeline.soft_pipeline.registry(handle)
+    }
+
+    /// Sets the 力抵消 policy of the soft-body force registries.
+    ///
+    /// Same [`ForceCancelConfig`](crate::dynamics::rigid_pipeline::ForceCancelConfig)
+    /// as the rigid bodies: the material's elastic load is the resistance that eats a
+    /// stored force while the particles it pushes on cannot move.
+    #[cfg(all(feature = "alloc", feature = "std", feature = "dim3"))]
+    pub fn set_soft_force_cancel(
+        &mut self,
+        config: crate::dynamics::rigid_pipeline::ForceCancelConfig,
+    ) {
+        let mut pipeline = self.physics_pipeline.soft_pipeline.config();
+        pipeline.cancel = config;
+        self.physics_pipeline.soft_pipeline.set_config(pipeline);
+    }
+
+    /// Permanently disables GPU compute for the soft-body projection *and* for every
+    /// other pipeline of this process, and keeps the CPU reference running.
+    ///
+    /// This is the "no GPU, ever" switch: no driver load, no probe, no fallback retry
+    /// on the next step. The aggregate is still satisfied — the projection runs, just
+    /// on the CPU.
+    #[cfg(all(feature = "alloc", feature = "std", feature = "dim3"))]
+    pub fn disable_soft_gpu(&mut self) {
+        self.physics_pipeline.soft_pipeline.disable_gpu();
+    }
+
+    /// The adapter the soft-body projection runs on, if one is in use.
+    #[cfg(all(feature = "alloc", feature = "std", feature = "dim3", feature = "gpu"))]
+    pub fn soft_gpu_info(&self) -> Option<&crate::dynamics::particle_pipeline::GpuInfo> {
+        self.physics_pipeline.soft_pipeline.gpu_info()
+    }
+
+    /// The soft-body pipeline configuration read from [`RAPIER_GPU`](crate::dynamics::particle_pipeline::GPU_DISABLE_ENV)
+    /// and [`RAPIER_SOFT_GPU`](crate::dynamics::soft_pipeline::SOFT_GPU_ENV).
+    ///
+    /// An `off`-like value latches the process-wide switch, so no pipeline of this
+    /// process touches a device afterwards; an `on`-like value enables the GPU policy
+    /// (the projection itself still needs a [`strain_limit`](crate::dynamics::soft_pipeline::SoftPipelineConfig::strain_limit)).
+    #[cfg(all(feature = "alloc", feature = "std", feature = "dim3"))]
+    pub fn soft_pipeline_config_from_env(
+        &self,
+    ) -> crate::dynamics::soft_pipeline::SoftPipelineConfig {
+        crate::dynamics::soft_pipeline::SoftPipelineConfig::from_env()
+    }
+
     /// Update broad-phase and narrow-phase collision detection without advancing simulation.
     ///
     /// Uses the prediction distance from this world's integration parameters. This is useful

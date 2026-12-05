@@ -70,6 +70,29 @@
   `bridge_contact_forces`, since the containers it reads are that bridge's output.
   Off by default (`ForceCancelMode::Off`); `PhysicsWorld::rigid_pipeline_stats` reports
   the resistance seen and the force absorbed.
+- 软体流水线 (`src/dynamics/soft_pipeline/`, 3D): the same six optimizations, applied to
+  soft bodies. The particles of every body are gathered into an SoA view
+  (`pos`/`vel`/`force`/`rest` as `SoaVec`, mass as `SoaScalar`, padded to the lane width)
+  and into a 一维化 record stream (`STREAM_STRIDE` Reals per particle); the edges are
+  evaluated explicitly 4/8-wide (`strain::evaluate`, one edge per lane, no cross-lane
+  operation); every pass runs through the rigid pipeline's 推栈/压栈 engine, so the result
+  cannot depend on the worker count; the strain limiter is a Jacobi projection that only
+  ever pulls over-stretched ends together. `SoftPipelineConfig::push_pop()` /
+  `strain_limited(limit)` opt in through `PhysicsWorld::set_soft_pipeline`; the default
+  config runs nothing.
+- Soft-body force registries and 力抵消: `SoftForceRegistry` keeps per-particle entries
+  across steps (classified by `ForceKind`, drained per `Persistence`), the pipeline adds
+  them to `particle.force` for the step and subtracts them in `finish`, so a user-set
+  force survives untouched. `PhysicsWorld::set_soft_force_cancel` fades what the material
+  demonstrably holds off (elastic load or the body's contact load), with the rigid
+  policy's kinds, budget, residual and per-step cap.
+- The soft-body strain projection is GPU-heterogeneous: with the `gpu` feature and a
+  usable adapter it runs the same two dispatches (measure every edge, then project every
+  particle) on the device, one read-back per stage, and falls back to the CPU reference
+  when there is no adapter, the build has no `gpu` feature, the edge count is below
+  `min_edges`, or a policy/failure is latched. `SoftPipelineConfig::strain_limited_on_gpu`
+  opts in, `PhysicsWorld::disable_soft_gpu` (or `RAPIER_SOFT_GPU=off` / `RAPIER_GPU=off`)
+  turns it off permanently for the process, and `soft_pipeline_stats().limit_on_gpu` reports which backend ran.
 
 ### Fixed
 

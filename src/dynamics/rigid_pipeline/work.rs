@@ -33,21 +33,50 @@ use crate::alloc_prelude::*;
 use crate::dynamics::particle_pipeline::stack::{LocalStack, QUEUE_EMPTY, WorkQueue};
 
 /// Push/pop distribution over dense indices, reused across steps.
-#[derive(Default)]
 pub struct WorkEngine {
     /// Shared claim cursor.
     queue: WorkQueue,
-    /// One LIFO per worker, kept allocated across steps.
+    /// One LIFO per worker, kept allocated across steps. Only a `parallel` build
+    /// claims batches, so only it needs stacks.
+    #[cfg(feature = "parallel")]
     stacks: Vec<LocalStack>,
     /// Items claimed and popped since the last [`Self::reset_stats`] (diagnostics).
     pushes: usize,
     pops: usize,
+    /// Whether [`Self::run`] spreads the batches over the pool. A pass that wants the
+    /// serial walk on a `parallel` build turns this off; the work and the values are
+    /// the same either way.
+    distributed: bool,
+}
+
+impl Default for WorkEngine {
+    fn default() -> Self {
+        Self {
+            queue: WorkQueue::default(),
+            #[cfg(feature = "parallel")]
+            stacks: Vec::new(),
+            pushes: 0,
+            pops: 0,
+            distributed: true,
+        }
+    }
 }
 
 impl WorkEngine {
     /// An empty engine.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Turns the parallel distribution of [`Self::run`] on or off. Off runs the same
+    /// batches on the calling thread, in order.
+    pub fn set_distributed(&mut self, distributed: bool) {
+        self.distributed = distributed;
+    }
+
+    /// Whether [`Self::run`] spreads the batches over the pool.
+    pub fn distributed(&self) -> bool {
+        self.distributed
     }
 
     /// Pushes recorded since the last reset.
@@ -82,6 +111,10 @@ impl WorkEngine {
         use rayon::prelude::*;
 
         if items == 0 {
+            return;
+        }
+        if !self.distributed {
+            self.walk_in_order(items, chunk, &body);
             return;
         }
         let workers = rayon::current_num_threads().max(1);
@@ -127,6 +160,14 @@ impl WorkEngine {
     /// same batched work, walked in order.
     #[cfg(not(feature = "parallel"))]
     pub fn run<F>(&mut self, items: usize, chunk: usize, body: F)
+    where
+        F: Fn(usize, usize, usize),
+    {
+        self.walk_in_order(items, chunk, &body);
+    }
+
+    /// The batches, walked in order on the calling thread.
+    fn walk_in_order<F>(&mut self, items: usize, chunk: usize, body: &F)
     where
         F: Fn(usize, usize, usize),
     {

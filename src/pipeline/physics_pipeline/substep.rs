@@ -356,6 +356,14 @@ impl PhysicsPipeline {
         self.counters.step_started();
         self.quarantine.clear();
 
+        // 软体流水线 (soft-body pipeline): the registry forces for this step, the
+        // 力抵消 pass and the optional strain limiter, all before the step reads a
+        // single particle. Off by default (`SoftPipelineConfig::default`), and a
+        // no-op when nothing is configured and no registry holds an entry.
+        #[cfg(all(feature = "alloc", feature = "std", feature = "dim3"))]
+        self.soft_pipeline
+            .prepare(soft_bodies, integration_parameters.dt);
+
         // Apply some of delayed wake-ups.
         self.counters.stages.user_changes.start();
         #[cfg(feature = "enhanced-determinism")]
@@ -774,6 +782,11 @@ impl PhysicsPipeline {
         self.update_soft_synced_collider_aabbs(&step_parameters, bodies, colliders, broad_phase);
         self.counters.cd.final_broad_phase_time.pause();
         self.counters.stages.collision_detection_time.pause();
+
+        // 软体流水线: take the registries' contribution back out of the particles, so
+        // the body's own `force` vector is left exactly as the user wrote it.
+        #[cfg(all(feature = "alloc", feature = "std", feature = "dim3"))]
+        self.soft_pipeline.finish(soft_bodies);
 
         self.counters.step_completed();
     }

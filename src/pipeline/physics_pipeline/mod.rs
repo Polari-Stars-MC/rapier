@@ -91,6 +91,11 @@ pub struct PhysicsPipeline {
     /// [`RigidPipelineConfig`](crate::dynamics::rigid_pipeline::RigidPipelineConfig).
     #[cfg(all(feature = "alloc", feature = "std", feature = "dim3"))]
     pub rigid_pipeline: crate::dynamics::rigid_pipeline::RigidPipeline,
+    /// 软体流水线: the soft bodies' SoA view, 一维化 stream, edge pass, per-particle
+    /// force registries and their 力抵消. Off by default; see
+    /// [`SoftPipelineConfig`](crate::dynamics::soft_pipeline::SoftPipelineConfig).
+    #[cfg(all(feature = "alloc", feature = "std", feature = "dim3"))]
+    pub soft_pipeline: crate::dynamics::soft_pipeline::SoftPipeline,
 }
 
 impl Default for PhysicsPipeline {
@@ -130,6 +135,8 @@ impl PhysicsPipeline {
             quarantine: Quarantine::default(),
             #[cfg(all(feature = "alloc", feature = "std", feature = "dim3"))]
             rigid_pipeline: crate::dynamics::rigid_pipeline::RigidPipeline::default(),
+            #[cfg(all(feature = "alloc", feature = "std", feature = "dim3"))]
+            soft_pipeline: crate::dynamics::soft_pipeline::SoftPipeline::default(),
         }
     }
 

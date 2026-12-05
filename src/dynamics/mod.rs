@@ -76,6 +76,18 @@ pub mod rigid_gpu;
 #[cfg(all(feature = "alloc", feature = "std", feature = "dim3"))]
 pub mod rigid_pipeline;
 
+// 软体流水线: the same six data-oriented optimizations applied to the soft bodies —
+// an SoA view of the particles plus their 一维化 stream (one flat slab for the whole
+// set), the per-particle force registry (`ForceKind` / `Persistence`, the rigid
+// registry at particle granularity) with the same 力抵消 policy, the elastic-load
+// pass on the edge stream distributed by the push/pop engine with 4/8-wide lanes,
+// and the optional Jacobi strain limiter --- which runs on a device when the build has
+// `gpu` and the machine has an adapter (GPU 异构), and on the CPU reference otherwise.
+// Off by default; three-dimensional, like the rigid pipeline whose push/pop engine and
+// cancellation policy it shares.
+#[cfg(all(feature = "alloc", feature = "std", feature = "dim3"))]
+pub mod soft_pipeline;
+
 // Granular-body (DEM) support — Phase 0 foundation. Same scaffolding as
 // `fluid.rs` (particle cloud, naive O(n²) neighbours, semi-implicit Euler)
 // with a spring-damper + Coulomb-friction contact model.

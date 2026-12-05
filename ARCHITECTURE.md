@@ -176,3 +176,55 @@ every cancellable entry that the world is demonstrably holding off:
   held by friction plainly does not move.
 - Enabling the pass enables `IntegrationParameters::bridge_contact_forces`
   automatically — the containers it reads are exactly that bridge's output.
+## The soft-body pipeline
+
+`src/dynamics/soft_pipeline/` is the soft-body counterpart of the two stages above:
+same six optimizations, same push/pop engine, same off-by-default rule, and 3D-only
+for the same reason (it borrows `particle_pipeline`'s SoA/SIMD buffers and
+`rigid_pipeline`'s `WorkEngine`).
+
+| File | Role |
+| --- | --- |
+| `soa.rs` | `SoftSoa`: the particles of every body as `SoaVec` (`pos`, `vel`, `force`, `rest`) + `SoaScalar` (`mass`, `inv_mass`), one `BodyRange` per body, and the 一维化 record stream (`STREAM_STRIDE` = four vectors) |
+| `strain.rs` | the edge stream: `EdgePack` (ends, rest lengths, tension-only flags), the SIMD 4/8-wide `evaluate` (direction, stretch, strain), the CSR `Incidence`, the elastic load and the Jacobi `limit_strain` |
+| `forces.rs` | `SoftForceRegistry` (per body, entries by `ForceKind` and `Persistence`), accumulation into the SoA force stream, and the 力抵消 rule |
+| `gpu.rs` | the device half of the projection (`gpu` feature): two dispatches per iteration, one read-back per stage, `f32` with the adapter policy of the particle pipeline |
+| `mod.rs` | `SoftPipeline`, `SoftPipelineConfig`, `SoftPipelineStats`, and the `prepare`/`finish` pair the step calls |
+
+A step does this, in this order, in `PhysicsPipeline::step_inner`:
+
+1. `prepare` — retain live registries, gather the set into the SoA view, pack the edges,
+   build the incidence table, evaluate the edge stream.
+2. the strain limiter, when configured: `strain_iterations` sweeps of
+   "measure every edge over the limit → move every particle by its incident edges'
+   average". On a device when the policy allows one, on the CPU reference otherwise.
+3. 力抵消 — the elastic load is the resistance; the registries fade what the material
+   holds off.
+4. accumulate the surviving registry forces into the SoA force stream, scatter them into
+   `particle.force` (`+1`), and snapshot the composition they were written to.
+5. the solver runs the step, reading `particle.force` as usual.
+6. `finish` subtracts exactly what was added (`-1`), so a user-set `force` is never
+   destroyed; if a tear or a split changed the set's composition mid-step, the write-back
+   is skipped rather than subtracted from the wrong particles.
+
+Determinism, as everywhere else in this fork: every kernel writes edge `e`'s columns at
+`e`; every reduction walks a particle's incident edges in ascending edge order (the CSR
+is filled sequentially in edge order); the registries are summed in `ForceKind` order,
+then insertion order, then ascending particle index; the reports are single ordered
+folds. The parallel result is the serial result for any worker count — and the device
+result is the CPU reference to `f32` rounding (asserted by
+`the_device_projection_matches_the_cpu_reference`).
+
+The cancellation rule is the rigid one transplanted onto particles: `Gravity`,
+`Friction`, `ContactReaction` and `Event` are never eaten; an entry fades only while its
+particles are blocked along it (`blocked_speed`) *and* either the material's elastic load
+opposes it (`-load · dir > 0`) or the body has a contact (`contact_load > 0` from the
+previous step, since `prepare` runs before this one). The budget is `|F| · held_fraction`
+— see `cancel.rs` for the rigid-body derivation, which is the same formula.
+
+The projection is deliberately conservative: it only ever pulls over-stretched ends
+together (a compressed or `tension_only` edge produces no excess), splits the correction
+by inverse mass, and under-relaxes by `omega / degree`, so a full sweep can never
+overshoot below the rest length. Because it is Jacobi, a uniform chain converges from its
+ends inwards over several steps rather than in one — which is why `strain_iterations`
+exists.
