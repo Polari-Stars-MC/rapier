@@ -102,6 +102,32 @@ impl PhysicsPipeline {
         let prediction = integration_parameters.prediction_distance();
         let dt = integration_parameters.dt;
 
+        // 刚体流水线: when the push/pop coordinate pass is enabled, it commits the
+        // same poses, collider transforms, world mass-properties and broad-phase
+        // AABBs as the loop below, but distributed by the claim/pop engine and
+        // merged back in dense body order (so the values are identical — see the
+        // `push_pop_coordinates_match_the_stock_path` test).
+        #[cfg(all(feature = "alloc", feature = "std", feature = "dim3"))]
+        if self.rigid_pipeline.config().push_pop {
+            self.rigid_pipeline.commit_poses(
+                islands.active_bodies(),
+                bodies,
+                colliders,
+                prediction,
+                dt,
+            );
+            let output = self.rigid_pipeline.pose_output();
+            self.end_step_collider_aabbs
+                .extend_from_slice(&output.moved);
+            self.quarantine
+                .body_workspace
+                .extend_from_slice(&output.quarantined_bodies);
+            self.quarantine
+                .collider_workspace
+                .extend_from_slice(&output.quarantined_colliders);
+            return;
+        }
+
         // Broad-phase AABB of a just-moved collider, with its parent body in hand
         // (same semantics as `Collider::compute_broad_phase_aabb`, minus its
         // per-collider body-arena lookup for the soft-CCD check).
@@ -692,6 +718,15 @@ impl PhysicsPipeline {
         // traversal instead would wipe one-shot/event forces after the first substep
         // and shrink the impulse a full-step transient force is meant to deliver.
         self.counters.stages.update_time.resume();
+        // 力抵消 (force cancellation): runs while this step's contact reaction and
+        // friction readouts are still alive, because those are the resistance a
+        // stored force is cancelled by. Off by default (`ForceCancelMode::Off`).
+        #[cfg(all(feature = "alloc", feature = "std", feature = "dim3"))]
+        self.rigid_pipeline.cancel_forces(
+            islands.active_bodies(),
+            bodies,
+            integration_parameters.dt,
+        );
         for handle in islands.active_bodies() {
             if let Some(rb) = bodies.get_mut_internal(handle) {
                 crate::dynamics::force_containers::drain_transient_forces(rb);

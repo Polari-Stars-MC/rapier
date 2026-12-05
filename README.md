@@ -81,6 +81,97 @@ also enable:
 rapier3d = { version = "*", features = ["parallel"] }
 ```
 
+### Rigid bodies: GPU contact relaxation
+
+Rigid-body contacts already get the same data-oriented treatment as everything else
+(structure-of-arrays bodies, explicit 4/8-wide SIMD constraint chunks, parallel
+push/pop islands, a one-dimensional chunk stream, persistent contacts with warm
+starting). What is *not* ported to the GPU is the solver itself: it is Gauss-Seidel,
+and its ordering is what makes it reproducible, which a device cannot replay.
+
+Instead, `rapier3d` (3D only) offers an **additive** relaxation stage: after the
+solver, the step's contacts get a Jacobi projection — order-independent, atomic-free,
+bit-identical across thread counts, and portable to a device. It only removes closing
+velocity, so it cannot inject energy, and it is **off by default**:
+
+```rust
+// Off (the default): nothing is probed, nothing changes.
+let mut world = PhysicsWorld::default();
+
+// Four extra relaxation iterations per step: on a GPU when this build has the `gpu`
+// feature and the machine has an adapter, on the CPU otherwise.
+world.set_rigid_gpu(RigidGpuConfig::enabled());
+
+// Or the same relaxation with no device access at all.
+world.set_rigid_gpu(RigidGpuConfig::cpu_only(4));
+
+// Permanently: the process-wide latch, shared with the fluid backend.
+world.disable_rigid_gpu();
+// ...or set RAPIER_RIGID_GPU=off (or RAPIER_GPU=off) in the environment.
+```
+
+The device path is a scalability path rather than a default: submit plus read-back
+costs a fixed ~0.4 ms per step, so a scene under `min_points` (8192 contact points)
+never touches the adapter, and the CPU sweep is what ordinary scenes get. On a
+mid-range discrete GPU the device breaks even at a few thousand contact points when
+many iterations are requested, and around ten thousand at four; past that it stays
+flat while the CPU scales with both points and iterations.
+
+```toml
+rapier3d = { version = "*", features = ["gpu", "parallel"] }
+```
+
+### Rigid bodies: push/pop coordinates and 力抵消 force cancellation
+
+Two more stages run on the rigid side, both distributed by the same 推栈/压栈
+(push/pop) work engine the particle pair stage uses: a worker claims a batch of body
+indices from an atomic cursor, pushes them on its own LIFO and pops them back one at a
+time. Every pop carries its dense body index with its values, so the merge reproduces
+a serial walk and the parallel result is bit-identical for any worker count.
+
+* **The coordinate pass** commits each moved body's `next_position` into its pose,
+  propagates it to the colliders, refreshes the world mass-properties and assigns every
+  moved collider's fresh broad-phase AABB. It replaces the pipeline's chunked advance
+  loop, and is **off by default** — turning it on changes no result. It is not a
+  speedup (the claim protocol and the deterministic merge cost a few percent; see
+  `ARCHITECTURE.md` for measurements): it is the same engine the particle stage uses,
+  with a result that cannot depend on the worker count.
+
+  ```rust
+  world.set_rigid_pipeline(RigidPipelineConfig::push_pop());
+  ```
+
+* **力抵消 (force cancellation)** lets contact resistance *consume* the persistent
+  forces it holds off, instead of leaving them wound up. A thruster pressed onto a wall
+  or a crate held by friction keeps its stored force at full magnitude while nothing
+  moves — and the step the obstruction goes away, the body jumps with everything that
+  was "saved up". With cancellation on, such a force fades:
+
+  ```rust
+  // Fade the forces contact resistance is absorbing, at half per second.
+  world.set_force_cancel(ForceCancelConfig::gradual(0.5));
+
+  // Only some kinds, with a floor of 20% and a per-step cap:
+  world.set_force_cancel(ForceCancelConfig {
+      kinds: CancelKinds::THRUST.union(CancelKinds::WIND),
+      residual: 0.2,
+      max_cancel_per_step: 25.0,
+      ..ForceCancelConfig::gradual(1.0)
+  });
+  ```
+
+  Which forces may be eaten is a policy: `Gravity`, `Friction`, `ContactReaction` and
+  `Event` never are (the contact force *is* the resistance, and an event force is a
+  one-shot impulse); thrust, wind, magnetic, user and custom forces are. A force is
+  only eaten while the body is **blocked** along it (`blocked_speed`, default 5 cm/s)
+  *and* touching something — a free-flying thruster keeps its thrust however slow it is.
+  The budget comes from the recorded contact reaction when it points straight back at
+  the force, and from the entry's own magnitude when the body is merely stalled in
+  reach of contacts (a resting contact's static friction is not a journaled impulse,
+  but the crate plainly does not move). `PhysicsWorld::rigid_pipeline_stats()` reports
+  what the pass absorbed; `ForceCancelMode::Instant` removes the absorbed part in one
+  step instead of fading it.
+
 ## C and C++ bindings
 
 See [`bindings/c/README.md`](bindings/c/README.md) for the C ABI, C++ ownership helpers, native build instructions,

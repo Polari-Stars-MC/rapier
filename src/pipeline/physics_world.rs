@@ -1,6 +1,8 @@
 use crate::alloc_prelude::*;
 #[cfg(all(feature = "alloc", feature = "std", feature = "dim3"))]
 use crate::dynamics::fluid::FluidWorld;
+#[cfg(all(feature = "alloc", feature = "std", feature = "dim3"))]
+use crate::dynamics::rigid_gpu::{RelaxStats, RigidGpuBackend, RigidGpuConfig};
 use crate::dynamics::{
     CCDSolver, GenericJoint, ImpulseJoint, ImpulseJointHandle, ImpulseJointSet,
     IntegrationParameters, IslandManager, Multibody, MultibodyJointHandle, MultibodyJointSet,
@@ -101,6 +103,13 @@ pub struct PhysicsWorld {
     #[cfg_attr(feature = "serde-serialize", serde(skip))]
     #[cfg(all(feature = "alloc", feature = "std", feature = "dim3"))]
     pub fluids: Vec<FluidWorld>,
+    /// The opt-in rigid-body contact relaxation (GPU when available, CPU otherwise).
+    ///
+    /// Runs nothing at all under [`RigidGpuConfig::default`]; enable it with
+    /// [`set_rigid_gpu`](Self::set_rigid_gpu).
+    #[cfg_attr(feature = "serde-serialize", serde(skip))]
+    #[cfg(all(feature = "alloc", feature = "std", feature = "dim3"))]
+    rigid_gpu: crate::dynamics::rigid_gpu::RigidGpu,
 }
 
 impl Default for PhysicsWorld {
@@ -121,6 +130,8 @@ impl Default for PhysicsWorld {
             ccd_solver: CCDSolver::new(),
             #[cfg(all(feature = "alloc", feature = "std", feature = "dim3"))]
             fluids: Vec::new(),
+            #[cfg(all(feature = "alloc", feature = "std", feature = "dim3"))]
+            rigid_gpu: Default::default(),
         }
     }
 }
@@ -176,6 +187,16 @@ impl PhysicsWorld {
             hooks,
             events,
         );
+        // Opt-in rigid-body contact relaxation: an order-independent (Jacobi) extra solve
+        // of this step's contacts, on the GPU when the world has one, on the CPU otherwise.
+        // No-op unless `set_rigid_gpu` enabled it (see `RigidGpuConfig`).
+        #[cfg(all(feature = "alloc", feature = "std", feature = "dim3"))]
+        self.rigid_gpu.step(
+            &mut self.bodies,
+            &self.colliders,
+            &self.narrow_phase,
+            self.integration_parameters.dt,
+        );
         // Phase 0 (fluid SPH): advance every fluid particle cloud independently,
         // after the rigid-body pipeline. No rigid coupling yet.
         //
@@ -189,6 +210,113 @@ impl PhysicsWorld {
                 fluid.step(dt);
             }
         }
+    }
+
+    // ── Rigid-body GPU relaxation ────────────────────────────────────────
+
+    /// Enables (or reconfigures) the rigid-body contact relaxation stage.
+    ///
+    /// The stage is an **extra, order-independent** contact solve on top of the
+    /// solver's own sweeps: every contact point computes its impulse delta from the
+    /// same frozen velocity snapshot (Jacobi), so the result does not depend on a
+    /// constraint ordering and ports to a device without changing the solver's
+    /// Gauss-Seidel behaviour. The accumulated impulse is clamped at zero, so the
+    /// stage can only remove closing velocity — it never adds energy.
+    ///
+    /// [`RigidGpuConfig::default`] is fully off. Use [`RigidGpuConfig::enabled`] to
+    /// run it on a GPU when this build has the `gpu` feature and the machine has a
+    /// usable adapter (falling back to the CPU silently), or
+    /// [`RigidGpuConfig::cpu_only`] to never touch a device.
+    ///
+    /// ```no_run
+    /// # use rapier3d::prelude::*;
+    /// # let mut world = PhysicsWorld::default();
+    /// world.set_rigid_gpu(RigidGpuConfig::enabled());
+    /// for _ in 0..100 {
+    ///     world.step();
+    /// }
+    /// println!("{:?}", world.rigid_gpu_backend());
+    /// ```
+    #[cfg(all(feature = "alloc", feature = "std", feature = "dim3"))]
+    pub fn set_rigid_gpu(&mut self, config: RigidGpuConfig) {
+        self.rigid_gpu.set_config(config);
+    }
+
+    /// The current rigid-body relaxation settings.
+    #[cfg(all(feature = "alloc", feature = "std", feature = "dim3"))]
+    pub fn rigid_gpu_config(&self) -> RigidGpuConfig {
+        *self.rigid_gpu.config()
+    }
+
+    /// Which backend the relaxation ran (or would run) on.
+    #[cfg(all(feature = "alloc", feature = "std", feature = "dim3"))]
+    pub fn rigid_gpu_backend(&self) -> RigidGpuBackend {
+        self.rigid_gpu.backend()
+    }
+
+    /// What the last step's relaxation did, if the stage ran.
+    #[cfg(all(feature = "alloc", feature = "std", feature = "dim3"))]
+    pub fn rigid_gpu_stats(&self) -> Option<&RelaxStats> {
+        self.rigid_gpu.stats()
+    }
+
+    /// Permanently disables GPU compute for the rest of the process.
+    ///
+    /// Idempotent and irreversible: the rigid relaxation (and every particle
+    /// pipeline of this process) stops touching a device, releases it, and keeps
+    /// running on the CPU. There is deliberately no counterpart to re-enable it —
+    /// restart the process to probe an adapter again.
+    #[cfg(all(feature = "alloc", feature = "std", feature = "dim3"))]
+    pub fn disable_rigid_gpu(&mut self) {
+        self.rigid_gpu.disable();
+    }
+
+    // ── 刚体流水线: push/pop coordinates + 力抵消 force cancellation ──────────
+
+    /// Installs a [`RigidPipelineConfig`](crate::dynamics::rigid_pipeline::RigidPipelineConfig):
+    /// the push/pop (推栈/压栈) coordinate pass and the force-cancellation policy.
+    ///
+    /// Both halves are off in [`RigidPipelineConfig::default`]. Turning the
+    /// coordinate pass on changes no result (it is the same pass, distributed); the
+    /// cancellation pass does change results by design, since it eats the stored
+    /// forces that contact resistance is already holding off.
+    #[cfg(all(feature = "alloc", feature = "std", feature = "dim3"))]
+    pub fn set_rigid_pipeline(
+        &mut self,
+        config: crate::dynamics::rigid_pipeline::RigidPipelineConfig,
+    ) {
+        self.physics_pipeline.rigid_pipeline.set_config(config);
+    }
+
+    /// The current rigid-pipeline configuration.
+    #[cfg(all(feature = "alloc", feature = "std", feature = "dim3"))]
+    pub fn rigid_pipeline_config(&self) -> &crate::dynamics::rigid_pipeline::RigidPipelineConfig {
+        self.physics_pipeline.rigid_pipeline.config()
+    }
+
+    /// What the last step's rigid-pipeline passes did.
+    #[cfg(all(feature = "alloc", feature = "std", feature = "dim3"))]
+    pub fn rigid_pipeline_stats(&self) -> &crate::dynamics::rigid_pipeline::RigidPipelineStats {
+        self.physics_pipeline.rigid_pipeline.stats()
+    }
+
+    /// Enables 力抵消 (force cancellation) with the given policy.
+    ///
+    /// Stored forces of a cancellable kind (thrust, wind, magnetic, user, custom)
+    /// are gradually absorbed by the contact resistance that opposes them, so a
+    /// body pressed against an obstruction does not keep winding a force up that
+    /// would burst the moment the obstruction goes away.
+    #[cfg(all(feature = "alloc", feature = "std", feature = "dim3"))]
+    pub fn set_force_cancel(&mut self, config: crate::dynamics::rigid_pipeline::ForceCancelConfig) {
+        let mut pipeline = *self.physics_pipeline.rigid_pipeline.config();
+        pipeline.cancel = config;
+        self.physics_pipeline.rigid_pipeline.set_config(pipeline);
+    }
+
+    /// The current force-cancellation policy.
+    #[cfg(all(feature = "alloc", feature = "std", feature = "dim3"))]
+    pub fn force_cancel_config(&self) -> crate::dynamics::rigid_pipeline::ForceCancelConfig {
+        self.physics_pipeline.rigid_pipeline.config().cancel
     }
 
     /// Update broad-phase and narrow-phase collision detection without advancing simulation.

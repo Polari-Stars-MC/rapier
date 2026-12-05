@@ -1,9 +1,9 @@
+#[cfg(feature = "dim3")]
+use super::ContactConstraintRollingPartSlim;
 use super::{
     ContactConstraintNormalPartSlim, ContactConstraintTangentPartSlim,
     ContactConstraintTwistPartSlim,
 };
-#[cfg(feature = "dim3")]
-use super::ContactConstraintRollingPartSlim;
 #[cfg(feature = "block-solver")]
 use crate::dynamics::solver::contact_constraint::BLOCK_SOLVER_MIN_CONDITION;
 use crate::dynamics::solver::manifold_store::ManifoldStore;
@@ -142,8 +142,7 @@ impl ContactWithTwistFrictionBuilder<SimdReal> {
         let restitution = SimdReal::from(array![|ii| manifolds[ii].data.restitution]);
         // Rolling resistance is optional: a flat `0.0` (the default) keeps every
         // rolling lane inert below, so unrelated scenes are unaffected.
-        let rolling_resistance =
-            SimdReal::from(array![|ii| manifolds[ii].data.rolling_resistance]);
+        let rolling_resistance = SimdReal::from(array![|ii| manifolds[ii].data.rolling_resistance]);
         let rolling_arm = SimdReal::from(array![|ii| manifolds[ii].data.rolling_arm]);
 
         let manifold_points = array![|ii| &manifolds[ii].data.solver_contacts[..counts[ii]]];

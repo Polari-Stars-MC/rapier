@@ -27,6 +27,49 @@
   `RAPIER_GPU=0` environment variable and the process-wide `disable_gpu_globally()` all
   set a one-way latch that prevents any adapter enumeration or device creation.
 - `RAPIER_PIPELINE_TRACE` and `RAPIER_GPU_TRACE` log per-stage timing breakdowns.
+- Rigid-body contact relaxation (`src/dynamics/rigid_gpu/`, 3D only): an extra,
+  order-independent Jacobi projection of the step's contacts, run after the solver. It
+  reads the narrow phase's manifolds into a structure-of-arrays `BodyPack`/`ContactPack`
+  (per-axis effective inverse mass, symmetric inverse inertia, body-major CSR), keeps
+  each point's speculative allowance (`dist / dt`) so resting stacks are not skipped,
+  and under-relaxes every sweep (`over_relaxation`, 0.7) so a tall stack does not
+  overshoot. The accumulated impulse is clamped at zero, so the stage can only remove
+  closing velocity: it cannot inject energy, and disabling it restores the solver's
+  output exactly.
+- GPU backend for that stage behind the existing `gpu` feature: WGSL `solve_points` /
+  `scatter_bodies` kernels (two passes per iteration, no atomics, one compute pass per
+  step), the same adapter policy as the fluid backend, and a read-back of the resulting
+  velocities. The CPU path is the reference the device is tested against (2e-3).
+- The rigid stage is off by default and opt-in per world: `PhysicsWorld::set_rigid_gpu`
+  with `RigidGpuConfig::enabled()` (device when usable), `RigidGpuConfig::cpu_only(n)`
+  (never probed) or `PhysicsWorld::disable_rigid_gpu` (latches the process-wide switch
+  shared with the fluid backend). `RAPIER_RIGID_GPU=off` / `RAPIER_GPU=off` do the same
+  from the environment. `min_points` (8192) keeps ordinary scenes on the CPU, where the
+  stage is cheaper than a device round-trip; `PhysicsWorld::rigid_gpu_backend` and
+  `rigid_gpu_stats` report what ran, why, and the residual closing speed before/after.
+- 刚体流水线 (`src/dynamics/rigid_pipeline/`, 3D): the rigid-body coordinate
+  pass distributed by the same 推栈/压栈 (push/pop) engine as the particle pair stage.
+  A worker claims a batch of dense body indices with one atomic, pushes it on its own
+  LIFO and pops it back; every value the pop computes (the committed pose, the collider
+  transform, the world mass-properties, the collider's fresh broad-phase AABB) carries
+  its dense index and is merged in `(dense index, sequence)` order, so the result is
+  bit-identical to a serial walk for any worker count — including the AABB feed order
+  the BVH's shape depends on. `RigidPipelineConfig::push_pop()` opts in
+  (`PhysicsWorld::set_rigid_pipeline`); it changes no result, and stays off by default.
+  It is a determinism/architecture feature rather than a speedup: measured within
+  noise at small scenes and ~15% slower than the chunked loop on 8k bodies with 36k
+  collider AABBs, because of the claim protocol and the merge.
+- 力抵消 (force cancellation): lets contact resistance consume the persistent forces it
+  is holding off, so a thruster pressed onto a wall or a crate held by friction does not
+  keep winding a force up that bursts the moment the obstruction goes away. Which kinds
+  may be eaten is a policy (`CancelKinds`: thrust/wind/magnetic/user/custom yes, gravity
+  and the contact readouts never), a force is only eaten while the body is blocked along
+  it (`blocked_speed`) and in contact, and the budget is `rate × absorbed × dt` per step
+  up to `max_cancel_per_step` and above a `residual` floor
+  (`ForceCancelConfig::gradual`, or `instant`). Enabling it enables
+  `bridge_contact_forces`, since the containers it reads are that bridge's output.
+  Off by default (`ForceCancelMode::Off`); `PhysicsWorld::rigid_pipeline_stats` reports
+  the resistance seen and the force absorbed.
 
 ### Fixed
 

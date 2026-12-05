@@ -436,7 +436,15 @@ impl PhysicsPipeline {
         // still borrowed) so the contact graph is never mutated concurrently and
         // the impulse data reflects this step's solve. These containers are NOT
         // re-summed by the force pipeline (see `compute_body_effective_forces`).
-        if integration_parameters.bridge_contact_forces {
+        //
+        // 力抵消 (force cancellation) reads exactly these containers to learn how hard
+        // the world is resisting a stored force, so enabling it enables the bridge:
+        // the pass would otherwise see no resistance and do nothing.
+        #[cfg(all(feature = "alloc", feature = "std", feature = "dim3"))]
+        let cancel_reads_contacts = self.rigid_pipeline.config().cancel.enabled();
+        #[cfg(not(all(feature = "alloc", feature = "std", feature = "dim3")))]
+        let cancel_reads_contacts = false;
+        if integration_parameters.bridge_contact_forces || cancel_reads_contacts {
             crate::dynamics::force_containers::bridge_solver_contact_forces(
                 narrow_phase,
                 bodies,

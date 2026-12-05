@@ -234,6 +234,18 @@ impl KindContainer {
         self.entries.len()
     }
 
+    /// The live entries, in insertion order (the order every summation uses).
+    pub fn entries_slice(&self) -> &[ForceEntry] {
+        &self.entries
+    }
+
+    /// The live entries, mutably — the hook the 力抵消 (force cancellation) pass
+    /// needs to *reduce* a stored force in place. Mutating an entry keeps its id,
+    /// so a caller's `remove(id)` keeps working.
+    pub fn entries_mut(&mut self) -> &mut [ForceEntry] {
+        &mut self.entries
+    }
+
     /// Whether the container is empty.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()

@@ -21,6 +21,8 @@ pub use self::rigid_body_components::*;
 pub use self::rigid_body_handle::RigidBodyHandle;
 #[cfg(feature = "alloc")]
 pub(crate) use self::rigid_body_set::ModifiedRigidBodies;
+#[cfg(all(feature = "alloc", feature = "std", feature = "dim3"))]
+pub use self::rigid_gpu::{RelaxStats, RigidGpuBackend, RigidGpuConfig};
 #[cfg(feature = "alloc")]
 pub(crate) use self::solver::StagedIslandSolver;
 pub use parry::mass_properties::MassProperties;
@@ -57,6 +59,22 @@ pub mod fluid;
 // and a wgpu backend with an automatic CPU fallback (`gpu` feature).
 #[cfg(all(feature = "alloc", feature = "std", feature = "dim3"))]
 pub mod particle_pipeline;
+
+// Rigid-body contact relaxation: the same design on the other side of the pipeline —
+// flat SoA contact packing from the narrow phase, a Jacobi (order-independent) impulse
+// projection, and the same GPU backend / CPU fallback / permanent disable switch.
+// Opt-in: `RigidGpuConfig::default()` runs nothing.
+#[cfg(all(feature = "alloc", feature = "std", feature = "dim3"))]
+pub mod rigid_gpu;
+
+// 刚体流水线: the push/pop (推栈/压栈) coordinate pass — poses and collider AABBs
+// committed through a claim/pop work engine with values assigned in dense body order
+// — plus the 力抵消 (force cancellation) pass, which lets contact resistance
+// gradually absorb the persistent forces it opposes. `parallel` distributes both
+// passes; off by default. Three-dimensional, like the particle pipeline whose
+// push/pop primitive it shares.
+#[cfg(all(feature = "alloc", feature = "std", feature = "dim3"))]
+pub mod rigid_pipeline;
 
 // Granular-body (DEM) support — Phase 0 foundation. Same scaffolding as
 // `fluid.rs` (particle cloud, naive O(n²) neighbours, semi-implicit Euler)

@@ -452,7 +452,11 @@ pub(super) fn process_pair(
             };
             // Collapse to zero when the arm is degenerate so the solver's clamp is
             // an exact no-op instead of producing NaN through `μ_r · N · 0 / 0`.
-            if arm.is_finite() && arm > 0.0 { arm } else { 0.0 }
+            if arm.is_finite() && arm > 0.0 {
+                arm
+            } else {
+                0.0
+            }
         } else {
             0.0
         };

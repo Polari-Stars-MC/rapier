@@ -891,7 +891,10 @@ impl<'a, T> ArenaShard<'a, T> {
         let index = index.into() as usize;
         let offset = index.checked_sub(self.base)?;
         match self.slots.get_mut(offset) {
-            Some(Entry::Occupied { generation: slot, value }) if *slot == generation => Some(value),
+            Some(Entry::Occupied {
+                generation: slot,
+                value,
+            }) if *slot == generation => Some(value),
             _ => None,
         }
     }

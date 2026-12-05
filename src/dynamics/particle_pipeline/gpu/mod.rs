@@ -28,7 +28,9 @@
 //! [`runtime`] for the probing half and [`kernel`] for the shaders.
 
 mod kernel;
-mod runtime;
+// Shared with the rigid-body contact relaxation (`crate::dynamics::rigid_gpu`): one
+// adapter-selection policy and one device-description path for the whole crate.
+pub(crate) mod runtime;
 
 use alloc::format;
 

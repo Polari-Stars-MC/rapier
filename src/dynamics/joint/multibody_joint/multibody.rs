@@ -737,8 +737,7 @@ impl Multibody {
                         let q = self.links[li].joint.coords[a];
                         let rest = self.links[li].joint.spring_ref[a];
                         let spring_pos_force = -k * (q - rest);
-                        let mut total =
-                            spring_pos_force - (k + c) * dt * self.velocities[idx];
+                        let mut total = spring_pos_force - (k + c) * dt * self.velocities[idx];
                         let cap = self.links[li].joint.spring_max_force[a];
                         if cap < Real::MAX {
                             total = total.clamp(-cap, cap);

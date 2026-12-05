@@ -86,6 +86,11 @@ pub struct PhysicsPipeline {
     /// `None` uses whichever pool the calling thread is in.
     #[cfg(all(feature = "parallel", not(feature = "unsync-callbacks")))]
     thread_pool: Option<std::sync::Arc<rayon::ThreadPool>>,
+    /// 刚体流水线: the push/pop (推栈/压栈) coordinate pass and the 力抵消 (force
+    /// cancellation) pass. Off by default; see
+    /// [`RigidPipelineConfig`](crate::dynamics::rigid_pipeline::RigidPipelineConfig).
+    #[cfg(all(feature = "alloc", feature = "std", feature = "dim3"))]
+    pub rigid_pipeline: crate::dynamics::rigid_pipeline::RigidPipeline,
 }
 
 impl Default for PhysicsPipeline {
@@ -123,6 +128,8 @@ impl PhysicsPipeline {
             end_step_collider_aabbs: vec![],
             soft_synced_colliders: vec![],
             quarantine: Quarantine::default(),
+            #[cfg(all(feature = "alloc", feature = "std", feature = "dim3"))]
+            rigid_pipeline: crate::dynamics::rigid_pipeline::RigidPipeline::default(),
         }
     }
 
