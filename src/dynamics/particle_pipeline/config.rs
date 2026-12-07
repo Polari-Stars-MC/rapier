@@ -182,6 +182,11 @@ pub enum GpuBackend {
     /// CUDA: the native backend contributed by the `mps-cuda` library. It reports
     /// the driver's own API instead of going through a portability layer.
     Cuda,
+    /// CANN: an Ascend NPU reached through AscendCL by the `mps-cann` library.
+    Cann,
+    /// OpenCL: the `mps-opencl` library, which covers Kirin and Maleoon GPUs and any
+    /// other OpenCL 1.2+ device.
+    OpenCl,
 }
 
 impl GpuBackend {
@@ -193,6 +198,8 @@ impl GpuBackend {
             GpuBackend::Metal => "Metal",
             GpuBackend::Gl => "OpenGL",
             GpuBackend::Cuda => "CUDA",
+            GpuBackend::Cann => "CANN",
+            GpuBackend::OpenCl => "OpenCL",
         }
     }
 }
