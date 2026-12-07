@@ -40,8 +40,7 @@
 
 pub mod config;
 pub mod force_fields;
-#[cfg(feature = "gpu")]
-pub mod gpu;
+mod gpu_device;
 pub mod grid;
 pub mod index;
 pub mod passes;
@@ -51,18 +50,17 @@ pub mod stack;
 
 use core::fmt;
 use core::sync::atomic::{AtomicBool, Ordering};
-#[cfg(any(feature = "gpu", feature = "parallel"))]
-use std::sync::Arc;
-#[cfg(feature = "gpu")]
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+
+use crate::dynamics::gpu_host::GpuDevice;
 
 use crate::alloc_prelude::*;
 use crate::math::{Real, Vector};
 
 pub use config::{
     BackendKind, DeviceClass, GPU_DISABLE_ENV, GpuBackend, GpuConfig, GpuInfo, GpuMode,
-    GpuPrecision, GpuUnavailable, PairAccumulation, ParticleStats, PipelineLimits, StackMode,
-    StepOptions, disable_gpu_globally, gpu_globally_disabled, parse_gpu_disable_env, vendor_name,
+    GpuPrecision, GpuUnavailable, ParticleStats, PipelineLimits, StackMode, StepOptions,
+    disable_gpu_globally, gpu_globally_disabled, parse_gpu_disable_env, vendor_name,
 };
 pub use force_fields::{ForceField, ForceFieldId, ForceFieldKind, ForceFieldSet, ForcePersistence};
 pub use grid::{Grid, NeighborIndex};
@@ -189,13 +187,15 @@ pub struct ParticlePipeline {
     backend: ParticleBackend,
     /// Latches "do not try the GPU again" after a device failure.
     gpu_failed: AtomicBool,
-    /// The wgpu device, when the GPU backend is initialised.
+    /// The device, when the GPU backend is initialised.
     ///
     /// Shared (`Arc`) so a cloned pipeline reuses the same device instead of
     /// creating a second one; a per-pipeline `disable_gpu` then only detaches this
-    /// handle.
-    #[cfg(feature = "gpu")]
-    gpu_device: Option<Arc<Mutex<gpu::GpuParticleBackend>>>,
+    /// handle. The implementation itself lives in a loadable library and is
+    /// supplied by [`crate::dynamics::gpu_host`].
+    gpu_device: Option<Arc<Mutex<Box<dyn GpuDevice>>>>,
+    /// The host-side scratch the fluid pair stage packs into.
+    gpu_scratch: gpu_device::FluidScratch,
     /// Persistent worker pool of the CPU parallel path.
     ///
     /// Created once (per thread count) and reused by every step: the OS threads are
@@ -228,8 +228,8 @@ impl Clone for ParticlePipeline {
             scratch_vel: self.scratch_vel.clone(),
             backend: self.backend.clone(),
             gpu_failed: AtomicBool::new(self.gpu_failed.load(Ordering::Relaxed)),
-            #[cfg(feature = "gpu")]
             gpu_device: self.gpu_device.clone(),
+            gpu_scratch: self.gpu_scratch.clone(),
             // A clone does not share the pool: it builds its own on first use, so a
             // clone with a different `threads` gets the right size.
             #[cfg(feature = "parallel")]
@@ -291,8 +291,8 @@ impl ParticlePipeline {
             scratch_vel: Vec::new(),
             backend: ParticleBackend::Cpu(None),
             gpu_failed: AtomicBool::new(false),
-            #[cfg(feature = "gpu")]
             gpu_device: None,
+            gpu_scratch: gpu_device::FluidScratch::default(),
             #[cfg(feature = "parallel")]
             pool: None,
             #[cfg(feature = "parallel")]
@@ -348,10 +348,7 @@ impl ParticlePipeline {
     }
 
     fn release_gpu(&mut self) {
-        #[cfg(feature = "gpu")]
-        {
-            self.gpu_device = None;
-        }
+        self.gpu_device = None;
     }
 
     /// Resolve the backend for the current configuration and cloud size.
@@ -383,28 +380,34 @@ impl ParticlePipeline {
             return;
         }
 
-        #[cfg(feature = "gpu")]
-        {
-            match gpu::GpuParticleBackend::get_or_init(
-                &mut self.gpu_device,
-                &self.gpu,
-                particle_count,
-            ) {
-                Ok(info) => {
-                    self.backend = ParticleBackend::Gpu(info);
+        // An open device is reused: probing again would create a second one for
+        // every step.
+        if let Some(existing) = self.gpu_device.as_ref() {
+            match existing.lock() {
+                Ok(device) => {
+                    self.backend = ParticleBackend::Gpu(device.info().clone());
                 }
-                Err(reason) => {
-                    if matches!(reason, GpuUnavailable::DeviceLost(_)) {
-                        self.gpu_failed.store(true, Ordering::Relaxed);
-                        self.release_gpu();
-                    }
-                    self.backend = ParticleBackend::Cpu(Some(reason));
+                Err(_) => {
+                    self.backend = ParticleBackend::Cpu(Some(GpuUnavailable::DeviceLost(
+                        "the gpu device handle was poisoned".into(),
+                    )));
                 }
             }
+            return;
         }
-        #[cfg(not(feature = "gpu"))]
-        {
-            self.backend = ParticleBackend::Cpu(Some(GpuUnavailable::FeatureNotEnabled));
+
+        match crate::dynamics::gpu_host::probe(&self.gpu) {
+            Ok(device) => {
+                self.backend = ParticleBackend::Gpu(device.info().clone());
+                self.gpu_device = Some(Arc::new(Mutex::new(device)));
+            }
+            Err(reason) => {
+                if matches!(reason, GpuUnavailable::DeviceLost(_)) {
+                    self.gpu_failed.store(true, Ordering::Relaxed);
+                    self.release_gpu();
+                }
+                self.backend = ParticleBackend::Cpu(Some(reason));
+            }
         }
     }
 
@@ -495,17 +498,26 @@ impl ParticlePipeline {
 
         // ── 4. The pair stage, on the selected backend ──────────────────────
         let mut gpu_ran = false;
-        #[cfg(feature = "gpu")]
         {
             let use_gpu = matches!(self.backend, ParticleBackend::Gpu(_));
             if use_gpu {
-                if let Some(device) = self.gpu_device.as_ref() {
-                    let result = device.lock().unwrap().run_step(
-                        &mut self.cloud,
-                        &self.grid,
-                        &self.coefficients,
-                        &self.limits,
-                    );
+                // The handle is cloned out of the field first: packing the step
+                // needs the pipeline mutably.
+                let handle = self.gpu_device.clone();
+                if let Some(device) = handle.as_ref() {
+                    let result = match device.lock() {
+                        Ok(mut guard) => gpu_device::run_step(
+                            guard.as_mut(),
+                            &mut self.gpu_scratch,
+                            &mut self.cloud,
+                            &self.grid,
+                            &self.coefficients,
+                            &self.limits,
+                        ),
+                        Err(_) => Err(GpuUnavailable::DeviceLost(
+                            "the gpu device handle was poisoned".into(),
+                        )),
+                    };
                     match result {
                         Ok(output) => {
                             // `neighbors` is the number of pairs each particle saw

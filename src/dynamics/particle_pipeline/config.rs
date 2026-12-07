@@ -179,6 +179,9 @@ pub enum GpuBackend {
     Metal,
     /// OpenGL ES 3.1 / GL 4.3: last-resort fallback on every desktop OS.
     Gl,
+    /// CUDA: the native backend contributed by the `mps-cuda` library. It reports
+    /// the driver's own API instead of going through a portability layer.
+    Cuda,
 }
 
 impl GpuBackend {
@@ -189,6 +192,7 @@ impl GpuBackend {
             GpuBackend::Dx12 => "DX12",
             GpuBackend::Metal => "Metal",
             GpuBackend::Gl => "OpenGL",
+            GpuBackend::Cuda => "CUDA",
         }
     }
 }
@@ -217,17 +221,6 @@ pub enum DeviceClass {
 }
 
 impl DeviceClass {
-    /// Ranking bonus: lower is better.
-    pub(crate) fn rank(self) -> u32 {
-        match self {
-            DeviceClass::Discrete => 0,
-            DeviceClass::Integrated => 1,
-            DeviceClass::Virtual => 2,
-            DeviceClass::Unknown => 3,
-            DeviceClass::Software => 4,
-        }
-    }
-
     /// Human-readable name.
     pub fn name(self) -> &'static str {
         match self {
@@ -256,18 +249,6 @@ pub enum GpuPrecision {
 }
 
 /// How the GPU backend accumulates pair contributions when float atomics are
-/// unavailable (e.g. older Intel iGPUs).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum PairAccumulation {
-    /// Build the pair list on the device (deterministic atomic counter) and run a
-    /// second pass that reads pairs; no float atomics are needed at all.
-    #[default]
-    PairList,
-    /// Let the device reject itself if `SHADER_FLOAT32_ATOMIC` is missing instead
-    /// of falling back to the pair-list layout.
-    RequireFloatAtomics,
-}
-
 /// Settings of one particle pipeline's GPU status probe.
 #[derive(Clone, Copy, Debug)]
 pub struct GpuConfig {
@@ -289,11 +270,6 @@ pub struct GpuConfig {
     /// Below this many particles, run on the CPU even when a GPU is available:
     /// a dispatch plus read-back costs ~0.1 ms, which dominates tiny clouds.
     pub min_particles_for_gpu: usize,
-    /// Hard cap on particles handled by one pipeline (any backend). `0` = no cap.
-    /// Guards against a stray `add_particle` loop exhausting 32-bit pair indices.
-    pub max_particles: usize,
-    /// Pair accumulation strategy on the GPU.
-    pub pair_accumulation: PairAccumulation,
 }
 
 impl Default for GpuConfig {
@@ -306,8 +282,6 @@ impl Default for GpuConfig {
             reject_virtual_adapters: true,
             allow_f32_on_f64: false,
             min_particles_for_gpu: 512,
-            max_particles: 4 * 1024 * 1024,
-            pair_accumulation: PairAccumulation::PairList,
         }
     }
 }
@@ -427,12 +401,18 @@ impl fmt::Display for BackendKind {
 pub enum GpuUnavailable {
     /// [`GpuMode::Off`] or the process-wide switch / [`GPU_DISABLE_ENV`].
     Disabled,
-    /// The build has no `gpu` feature: no GPU code was linked in.
+    /// Reserved: the build had no GPU support compiled in. The device code now
+    /// lives in a loadable library, so "not there" is
+    /// [`GpuUnavailable::LibraryMissing`]; the variant stays so the published
+    /// reason code keeps its old meaning.
     FeatureNotEnabled,
+    /// No GPU library is loaded: absent, unloadable, or rejected by the loader.
+    LibraryMissing,
+    /// A GPU library is loaded but this backend cannot run here (no driver, no
+    /// runtime, an unsupported device).
+    BackendUnavailable,
     /// No adapter matched the configuration.
     NoAdapter,
-    /// The target platform cannot host a compute device (wasm, no_std, spirv).
-    UnsupportedPlatform,
     /// The `f64` build refused an `f32` device (see [`GpuConfig::allow_f32_on_f64`]).
     PrecisionMismatch,
     /// Adapter/device initialisation failed.
@@ -452,12 +432,15 @@ impl fmt::Display for GpuUnavailable {
         match self {
             GpuUnavailable::Disabled => f.write_str("gpu compute disabled by configuration"),
             GpuUnavailable::FeatureNotEnabled => {
-                f.write_str("the `gpu` cargo feature is not enabled for this build")
+                f.write_str("gpu support is not compiled into this build")
+            }
+            GpuUnavailable::LibraryMissing => {
+                f.write_str("no gpu library is loaded (mps-gpu / mps-wgpu / mps-cuda)")
+            }
+            GpuUnavailable::BackendUnavailable => {
+                f.write_str("the loaded gpu backend cannot run on this machine")
             }
             GpuUnavailable::NoAdapter => f.write_str("no usable gpu adapter"),
-            GpuUnavailable::UnsupportedPlatform => {
-                f.write_str("this platform cannot host a gpu compute device")
-            }
             GpuUnavailable::PrecisionMismatch => {
                 f.write_str("f64 build refuses an f32-only gpu (set `allow_f32_on_f64`)")
             }

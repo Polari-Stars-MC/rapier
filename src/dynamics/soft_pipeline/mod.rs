@@ -52,8 +52,7 @@
 //! reference to `f32` rounding.
 
 pub mod forces;
-#[cfg(feature = "gpu")]
-mod gpu;
+mod gpu_device;
 pub mod soa;
 pub mod strain;
 
@@ -68,9 +67,8 @@ pub use self::strain::{
 };
 
 use crate::alloc_prelude::*;
-#[cfg(feature = "gpu")]
+use crate::dynamics::gpu_host::GpuDevice;
 use crate::dynamics::particle_pipeline::GpuConfig;
-#[cfg(feature = "gpu")]
 use crate::dynamics::particle_pipeline::GpuInfo;
 use crate::dynamics::particle_pipeline::soa::SoaVec;
 use crate::dynamics::particle_pipeline::{GpuMode, GpuUnavailable};
@@ -299,8 +297,9 @@ pub struct SoftPipeline {
     /// Why the device is not being used, latched after the first failure.
     gpu_unavailable: Option<GpuUnavailable>,
     /// The device projector, once one has been created.
-    #[cfg(feature = "gpu")]
-    device: Option<gpu::GpuProjector>,
+    device: Option<Box<dyn GpuDevice>>,
+    /// The host-side scratch the projection is packed into.
+    projection_scratch: gpu_device::ProjectScratch,
 }
 
 impl SoftPipeline {
@@ -339,7 +338,6 @@ impl SoftPipeline {
     }
 
     /// The adapter the projection runs on, if one is in use.
-    #[cfg(feature = "gpu")]
     pub fn gpu_info(&self) -> Option<&GpuInfo> {
         self.device.as_ref().map(|device| device.info())
     }
@@ -351,10 +349,7 @@ impl SoftPipeline {
     }
 
     fn release_device(&mut self) {
-        #[cfg(feature = "gpu")]
-        {
-            self.device = None;
-        }
+        self.device = None;
     }
 
     /// The last [`Self::prepare`]'s report.
@@ -531,17 +526,7 @@ impl SoftPipeline {
             };
         }
         let omega = self.config.strain_omega.clamp(0.0, 1.0);
-        #[cfg(feature = "gpu")]
         let projected = self.project_on_gpu(limit, omega);
-        #[cfg(not(feature = "gpu"))]
-        let projected = {
-            // A device was asked for but this build has no `gpu` feature: the CPU
-            // reference runs, and the report says why.
-            if self.config.gpu != GpuMode::Off && self.gpu_unavailable.is_none() {
-                self.gpu_unavailable = Some(GpuUnavailable::FeatureNotEnabled);
-            }
-            false
-        };
         if !projected {
             limit_strain(
                 &mut self.engine,
@@ -569,7 +554,6 @@ impl SoftPipeline {
 
     /// The same sweep on a device. `false` means "run the CPU reference instead":
     /// no policy, no usable adapter, too few edges, or a latched failure.
-    #[cfg(feature = "gpu")]
     fn project_on_gpu(&mut self, limit: Real, omega: Real) -> bool {
         if self.config.gpu == GpuMode::Off || self.pack.len() < self.config.min_edges {
             return false;
@@ -587,7 +571,7 @@ impl SoftPipeline {
                 mode: self.config.gpu,
                 ..GpuConfig::default()
             };
-            match gpu::GpuProjector::new(&config) {
+            match crate::dynamics::gpu_host::probe(&config) {
                 Ok(device) => self.device = Some(device),
                 // No adapter, a lost device, an `f32` device on an `f64` build: the
                 // reason is latched so later steps do not probe again.
@@ -597,7 +581,16 @@ impl SoftPipeline {
         let Some(device) = self.device.as_mut() else {
             return false;
         };
-        let outcome = device.project(&mut self.soa, &self.pack, &self.incidence, limit, omega, 1);
+        let outcome = gpu_device::project(
+            device.as_mut(),
+            &mut self.projection_scratch,
+            &mut self.soa,
+            &self.pack,
+            &self.incidence,
+            limit,
+            omega,
+            1,
+        );
         match outcome {
             Ok(()) => {
                 self.stats.limit_on_gpu = true;
@@ -995,7 +988,6 @@ mod tests {
         assert!(after.iter().all(|p| p.is_finite()));
     }
 
-    #[cfg(feature = "gpu")]
     #[test]
     fn the_device_projection_matches_the_cpu_reference() {
         let (mut set_cpu, _h, _b, _c) = grid(40);

@@ -433,7 +433,7 @@ impl PhysicsWorld {
     }
 
     /// The adapter the soft-body projection runs on, if one is in use.
-    #[cfg(all(feature = "alloc", feature = "std", feature = "dim3", feature = "gpu"))]
+    #[cfg(all(feature = "alloc", feature = "std", feature = "dim3"))]
     pub fn soft_gpu_info(&self) -> Option<&crate::dynamics::particle_pipeline::GpuInfo> {
         self.physics_pipeline.soft_pipeline.gpu_info()
     }

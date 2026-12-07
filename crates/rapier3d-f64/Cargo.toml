@@ -72,11 +72,6 @@ enhanced-determinism = ["simba/libm_force", "parry3d-f64/enhanced-determinism"]
 debug-render = []
 profiler = ["dep:web-time"] # Enables the internal profiler.
 bytemuck = ["dep:bytemuck"]
-# Runs the particle pipeline (fluids) on the GPU through wgpu when the machine has
-# one, and on the CPU otherwise. Adds the `wgpu`, `pollster` and `bytemuck` deps;
-# the CPU paths are unaffected, and `GpuMode::Off` / `RAPIER_GPU` keeps the driver
-# untouched.
-gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck", "std"]
 
 # Feature used for debugging only.
 debug-disable-legitimate-fe-exceptions = []
@@ -124,8 +119,6 @@ web-time = { workspace = true, optional = true }
 rayon = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 bytemuck = { workspace = true, optional = true }
-wgpu = { workspace = true, optional = true }
-pollster = { workspace = true, optional = true }
 bincode = { workspace = true, optional = true }
 
 # Nalgebra is only included on non-spirv targets. On spirv, rapier exposes only the

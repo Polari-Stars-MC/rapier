@@ -56,16 +56,15 @@
 //! switch shared with the particle pipeline).
 
 mod contacts;
-#[cfg(feature = "gpu")]
-mod gpu;
-#[cfg(feature = "gpu")]
-mod gpu_kernel;
+mod gpu_device;
 mod relax;
 
 use core::fmt;
 
+use alloc::boxed::Box;
+
 use crate::dynamics::RigidBodySet;
-#[cfg(feature = "gpu")]
+use crate::dynamics::gpu_host::GpuDevice;
 use crate::dynamics::particle_pipeline::GpuConfig;
 use crate::dynamics::particle_pipeline::config::BackendPreference;
 use crate::dynamics::particle_pipeline::{
@@ -259,7 +258,6 @@ impl RigidGpuConfig {
     }
 
     /// The particle-pipeline config this one delegates device selection to.
-    #[cfg(feature = "gpu")]
     fn device_config(&self) -> GpuConfig {
         GpuConfig {
             mode: self.mode,
@@ -294,8 +292,9 @@ pub(crate) struct RigidGpu {
     packed: ContactPack,
     scratch: RelaxScratch,
     unavailable: Option<GpuUnavailable>,
-    #[cfg(feature = "gpu")]
-    device: Option<gpu::GpuRelaxer>,
+    device: Option<Box<dyn GpuDevice>>,
+    /// The host-side scratch the relaxation is packed into.
+    device_scratch: gpu_device::RelaxScratch,
     stats: Option<RelaxStats>,
 }
 
@@ -309,14 +308,11 @@ impl RigidGpu {
             self.release_device();
             // Report why the next step will not touch a device, instead of silently
             // leaving the previous (device) reason in place.
-            #[cfg(feature = "gpu")]
-            {
-                self.unavailable = Some(if config.stage_enabled() {
-                    GpuUnavailable::Disabled
-                } else {
-                    GpuUnavailable::FeatureNotEnabled
-                });
-            }
+            self.unavailable = Some(if config.stage_enabled() {
+                GpuUnavailable::Disabled
+            } else {
+                GpuUnavailable::FeatureNotEnabled
+            });
         }
         self.config = config;
     }
@@ -336,26 +332,17 @@ impl RigidGpu {
     }
 
     pub fn backend(&self) -> RigidGpuBackend {
-        #[cfg(feature = "gpu")]
         if let Some(device) = &self.device {
             return RigidGpuBackend::Gpu(device.info().clone());
         }
         if !self.config.stage_enabled() {
             return RigidGpuBackend::Cpu(Some(GpuUnavailable::Disabled));
         }
-        #[cfg(not(feature = "gpu"))]
-        {
-            RigidGpuBackend::Cpu(Some(GpuUnavailable::FeatureNotEnabled))
-        }
-        #[cfg(feature = "gpu")]
         RigidGpuBackend::Cpu(self.unavailable.clone().or(Some(GpuUnavailable::Disabled)))
     }
 
     fn release_device(&mut self) {
-        #[cfg(feature = "gpu")]
-        {
-            self.device = None;
-        }
+        self.device = None;
     }
 
     /// Runs the relaxation stage on this step's contacts, if enabled.
@@ -393,13 +380,11 @@ impl RigidGpu {
         let residual_before = contacts::max_closing(&self.bodies, &self.packed);
         let iterations = self.config.iterations;
         let omega = self.config.relaxation();
-        #[cfg_attr(not(feature = "gpu"), allow(unused_mut))]
         let mut on_gpu = false;
 
-        #[cfg(feature = "gpu")]
         if self.config.gpu_allowed() && points >= self.config.min_points {
             if self.device.is_none() && self.unavailable.is_none() {
-                match gpu::GpuRelaxer::new(&self.config.device_config()) {
+                match crate::dynamics::gpu_host::probe(&self.config.device_config()) {
                     Ok(device) => self.device = Some(device),
                     Err(reason) => self.unavailable = Some(reason),
                 }
@@ -407,9 +392,14 @@ impl RigidGpu {
             // `self.device`, `self.bodies` and `self.packed` are disjoint fields, so the
             // mutable device borrow coexists with the packed state.
             let outcome = match self.device.as_mut() {
-                Some(device) => {
-                    Some(device.relax(&mut self.bodies, &self.packed, iterations, omega))
-                }
+                Some(device) => Some(gpu_device::relax(
+                    device.as_mut(),
+                    &mut self.device_scratch,
+                    &mut self.bodies,
+                    &self.packed,
+                    iterations,
+                    omega,
+                )),
                 None => None,
             };
             match outcome {

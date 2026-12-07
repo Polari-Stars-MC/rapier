@@ -60,9 +60,15 @@ pub mod fluid;
 #[cfg(all(feature = "alloc", feature = "std", feature = "dim3"))]
 pub mod particle_pipeline;
 
+// The seam between the three GPU stages and a device implementation that lives in
+// a loadable library. This is the only module that knows the shape of a device
+// step; the stages themselves stay free of any graphics dependency.
+#[cfg(all(feature = "alloc", feature = "std", feature = "dim3"))]
+pub mod gpu_host;
+
 // Rigid-body contact relaxation: the same design on the other side of the pipeline —
 // flat SoA contact packing from the narrow phase, a Jacobi (order-independent) impulse
-// projection, and the same GPU backend / CPU fallback / permanent disable switch.
+// projection, and the same device backend / CPU fallback / permanent disable switch.
 // Opt-in: `RigidGpuConfig::default()` runs nothing.
 #[cfg(all(feature = "alloc", feature = "std", feature = "dim3"))]
 pub mod rigid_gpu;

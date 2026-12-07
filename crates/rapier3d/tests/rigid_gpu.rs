@@ -40,8 +40,8 @@ fn gpu_stage_matches_the_cpu_reference() {
     let stats = gpu.rigid_gpu_stats().expect("the stage ran");
     assert_eq!(stats.iterations, 6);
 
-    #[cfg(not(feature = "gpu"))]
-    assert!(!stats.on_gpu, "no `gpu` feature means no device");
+    // Without a loaded GPU library the stage must stay on the CPU.
+    assert!(!stats.on_gpu, "no gpu library means no device");
 
     if !stats.on_gpu {
         // No adapter, or the build refused it: the CPU fallback is the documented

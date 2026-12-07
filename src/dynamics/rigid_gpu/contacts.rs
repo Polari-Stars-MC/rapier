@@ -123,7 +123,6 @@ impl BodyPack {
             .unwrap_or(Vector::ZERO)
     }
 
-    #[cfg(feature = "gpu")]
     pub fn set(&mut self, slot: usize, linear: Vector, angular: Vector) {
         self.linear[slot] = linear;
         self.angular[slot] = angular;
