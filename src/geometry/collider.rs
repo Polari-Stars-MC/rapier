@@ -64,6 +64,7 @@ pub struct Collider {
     pub(crate) deformable_mesh_ref: Option<crate::dynamics::SoftMeshRef>,
     /// User-defined data associated to this collider.
     pub user_data: u128,
+    pub cold_dirty: bool,
 }
 
 impl Collider {
@@ -179,6 +180,7 @@ impl Collider {
             flags,
             contact_force_event_threshold,
             user_data,
+            cold_dirty: _,
             contact_skin,
             deformable_mesh_ref: _soft_mesh, // The soft-body markers belong to the collider's identity.
         } = other;
@@ -193,6 +195,7 @@ impl Collider {
         self.material = *material;
         self.contact_force_event_threshold = *contact_force_event_threshold;
         self.user_data = *user_data;
+        self.cold_dirty = true;
         self.flags = *flags;
         self.changes = ColliderChanges::all();
         self.contact_skin = *contact_skin;
@@ -209,6 +212,7 @@ impl Collider {
     ///
     /// Use to opt colliders into custom collision filtering logic.
     pub fn set_active_hooks(&mut self, active_hooks: ActiveHooks) {
+        self.cold_dirty = true;
         self.flags.active_hooks = active_hooks;
     }
 
@@ -224,6 +228,7 @@ impl Collider {
     /// Set to `ActiveEvents::COLLISION_EVENTS` to receive started/stopped collision notifications.
     /// Set to `ActiveEvents::CONTACT_FORCE_EVENTS` to receive force threshold events.
     pub fn set_active_events(&mut self, active_events: ActiveEvents) {
+        self.cold_dirty = true;
         self.flags.active_events = active_events;
     }
 
@@ -234,6 +239,7 @@ impl Collider {
 
     /// Sets the collision types enabled for this collider.
     pub fn set_active_collision_types(&mut self, active_collision_types: ActiveCollisionTypes) {
+        self.cold_dirty = true;
         self.flags.active_collision_types = active_collision_types;
     }
 
@@ -248,6 +254,7 @@ impl Collider {
     ///
     /// See the documentation of [`ColliderBuilder::contact_skin`] for details.
     pub fn set_contact_skin(&mut self, skin_thickness: Real) {
+        self.cold_dirty = true;
         self.contact_skin = skin_thickness;
     }
 
@@ -265,6 +272,7 @@ impl Collider {
     /// Controls how much this surface resists sliding. Higher values = more grip.
     /// Works with other collider's friction via the combine rule.
     pub fn set_friction(&mut self, coefficient: Real) {
+        self.cold_dirty = true;
         self.material.friction = coefficient
     }
 
@@ -279,6 +287,7 @@ impl Collider {
     /// coefficient with the friction coefficient of the other collider it
     /// is in contact with.
     pub fn set_friction_combine_rule(&mut self, rule: CoefficientCombineRule) {
+        self.cold_dirty = true;
         self.material.friction_combine_rule = rule;
     }
 
@@ -297,6 +306,7 @@ impl Collider {
     /// Controls how much velocity is preserved after impact. Higher values = more bounce.
     /// Works with other collider's restitution via the combine rule.
     pub fn set_restitution(&mut self, coefficient: Real) {
+        self.cold_dirty = true;
         self.material.restitution = coefficient
     }
 
@@ -311,11 +321,13 @@ impl Collider {
     /// coefficient with the restitution coefficient of the other collider it
     /// is in contact with.
     pub fn set_restitution_combine_rule(&mut self, rule: CoefficientCombineRule) {
+        self.cold_dirty = true;
         self.material.restitution_combine_rule = rule;
     }
 
     /// Sets the total force magnitude beyond which a contact force event can be emitted.
     pub fn set_contact_force_event_threshold(&mut self, threshold: Real) {
+        self.cold_dirty = true;
         self.contact_force_event_threshold = threshold;
     }
 
@@ -324,6 +336,7 @@ impl Collider {
     /// Sensors detect overlaps but don't create physical contact forces.
     /// Use `true` for trigger zones, `false` for solid collision shapes.
     pub fn set_sensor(&mut self, is_sensor: bool) {
+        self.cold_dirty = true;
         if is_sensor != self.is_sensor() {
             self.changes.insert(ColliderChanges::TYPE);
             self.coll_type = if is_sensor {
@@ -346,6 +359,7 @@ impl Collider {
     /// When disabled, the collider is excluded from all collision detection and physics.
     /// Useful for temporarily "turning off" colliders without removing them.
     pub fn set_enabled(&mut self, enabled: bool) {
+        self.cold_dirty = true;
         match self.flags.enabled {
             ColliderEnabled::Enabled | ColliderEnabled::DisabledByParent => {
                 if !enabled {
@@ -454,6 +468,7 @@ impl Collider {
     ///
     /// Use to control collision filtering (like changing layers).
     pub fn set_collision_groups(&mut self, groups: InteractionGroups) {
+        self.cold_dirty = true;
         if self.flags.collision_groups != groups {
             self.changes.insert(ColliderChanges::GROUPS);
             self.flags.collision_groups = groups;
@@ -469,6 +484,7 @@ impl Collider {
 
     /// Changes the solver groups (advanced contact resolution filtering).
     pub fn set_solver_groups(&mut self, groups: InteractionGroups) {
+        self.cold_dirty = true;
         if self.flags.solver_groups != groups {
             self.changes.insert(ColliderChanges::GROUPS);
             self.flags.solver_groups = groups;
@@ -526,6 +542,7 @@ impl Collider {
     /// The mass and angular inertia of this collider will be computed automatically based on its
     /// shape.
     pub fn set_density(&mut self, density: Real) {
+        self.cold_dirty = true;
         self.do_set_mass_properties(ColliderMassProps::Density(density));
     }
 
@@ -539,6 +556,7 @@ impl Collider {
     /// The angular inertia of this collider will be computed automatically based on its shape
     /// and this mass value.
     pub fn set_mass(&mut self, mass: Real) {
+        self.cold_dirty = true;
         self.do_set_mass_properties(ColliderMassProps::Mass(mass));
     }
 
@@ -549,6 +567,7 @@ impl Collider {
     /// [`ColliderBuilder::mass`], or [`ColliderBuilder::mass_properties`]
     /// for this collider.
     pub fn set_mass_properties(&mut self, mass_properties: MassProperties) {
+        self.cold_dirty = true;
         self.do_set_mass_properties(ColliderMassProps::MassProperties(Box::new(mass_properties)))
     }
 
@@ -579,6 +598,7 @@ impl Collider {
 
     /// Sets the shape of this collider.
     pub fn set_shape(&mut self, shape: SharedShape) {
+        self.cold_dirty = true;
         self.changes.insert(ColliderChanges::SHAPE);
         self.shape = shape;
     }
@@ -1703,6 +1723,7 @@ impl ColliderBuilder {
             coll_type,
             contact_force_event_threshold: self.contact_force_event_threshold,
             contact_skin: self.contact_skin,
+            cold_dirty: true,
             deformable_mesh_ref: None,
             user_data: self.user_data,
         }

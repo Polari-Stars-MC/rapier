@@ -100,6 +100,7 @@ pub struct RigidBody {
     pub(crate) soft_motion_margin: Real,
     /// User-defined data associated to this rigid-body.
     pub user_data: u128,
+    pub cold_dirty: bool,
 }
 
 #[cfg(feature = "serde-serialize")]
@@ -132,6 +133,7 @@ impl RigidBody {
             dominance: RigidBodyDominance::default(),
             enabled: true,
             user_data: 0,
+            cold_dirty: true,
             additional_solver_iterations: 0,
             max_linvel: None,
             max_angvel: None,
@@ -188,6 +190,7 @@ impl RigidBody {
             additional_pgs_iterations,
             soft_body: _soft_body, // The soft-body markers belong to the proxy, not to its state.
             soft_cluster: _soft_cluster,
+            cold_dirty: _,
             soft_motion_margin: _soft_motion_margin, // Engine-managed, like the markers.
             user_data,
             max_linvel,
@@ -211,6 +214,7 @@ impl RigidBody {
         self.user_data = *user_data;
         self.max_linvel = *max_linvel;
         self.max_angvel = *max_angvel;
+        self.cold_dirty = true;
 
         self.changes = RigidBodyChanges::all();
     }
@@ -249,6 +253,7 @@ impl RigidBody {
     /// max(additional_solver_iterations)` substeps, so the cost scales with component size —
     /// attaching an elevated body to a large pile substeps the pile too.
     pub fn set_additional_solver_iterations(&mut self, additional_iterations: usize) {
+        self.cold_dirty = true;
         self.additional_solver_iterations = additional_iterations;
     }
 
@@ -264,6 +269,7 @@ impl RigidBody {
     /// island component containing this rigid-body (default: 0); the component runs the largest
     /// request, soft bodies asking three ([`crate::dynamics::SoftBodyParticleSettings`]).
     pub fn set_additional_pgs_iterations(&mut self, additional_iterations: usize) {
+        self.cold_dirty = true;
         self.additional_pgs_iterations = additional_iterations;
     }
 
@@ -285,6 +291,7 @@ impl RigidBody {
 
     /// Sets whether this rigid-body is enabled or not.
     pub fn set_enabled(&mut self, enabled: bool) {
+        self.cold_dirty = true;
         if enabled != self.enabled {
             if enabled {
                 // NOTE: this is probably overkill, but it makes sure we don’t
@@ -316,6 +323,7 @@ impl RigidBody {
     /// - `1.0+` = rapid slowdown (thick fluid)
     #[inline]
     pub fn set_linear_damping(&mut self, damping: Real) {
+        self.cold_dirty = true;
         self.damping.linear_damping = damping;
     }
 
@@ -332,6 +340,7 @@ impl RigidBody {
     /// Controls how fast spinning objects slow down.
     #[inline]
     pub fn set_angular_damping(&mut self, damping: Real) {
+        self.cold_dirty = true;
         self.damping.angular_damping = damping
     }
 
@@ -342,6 +351,7 @@ impl RigidBody {
 
     /// Sets the type of this rigid-body.
     pub fn set_body_type(&mut self, status: RigidBodyType, wake_up: bool) {
+        self.cold_dirty = true;
         if self.is_soft_frame() || status.is_soft_frame() {
             // Soft-frame proxies are created and removed with their cluster only: a body
             // cannot be turned into one, and a proxy cannot change kind.
@@ -400,6 +410,7 @@ impl RigidBody {
     /// Sets the axes along which this rigid-body cannot translate or rotate.
     #[inline]
     pub fn set_locked_axes(&mut self, locked_axes: LockedAxes, wake_up: bool) {
+        self.cold_dirty = true;
         if self.is_soft_frame() {
             // A soft-frame proxy's state is derived from its cluster's particles: this
             // setter is ignored for it.
@@ -427,6 +438,7 @@ impl RigidBody {
     /// Use for characters that shouldn't tip over, or objects that should only slide.
     #[inline]
     pub fn lock_rotations(&mut self, locked: bool, wake_up: bool) {
+        self.cold_dirty = true;
         if self.is_soft_frame() {
             // A soft-frame proxy's state is derived from its cluster's particles: this
             // setter is ignored for it.
@@ -453,6 +465,7 @@ impl RigidBody {
         allow_rotations_z: bool,
         wake_up: bool,
     ) {
+        self.cold_dirty = true;
         if self.is_soft_frame() {
             // A soft-frame proxy's state is derived from its cluster's particles: this
             // setter is ignored for it.
@@ -488,6 +501,7 @@ impl RigidBody {
         allow_rotations_z: bool,
         wake_up: bool,
     ) {
+        self.cold_dirty = true;
         self.set_enabled_rotations(
             allow_rotations_x,
             allow_rotations_y,
@@ -502,6 +516,7 @@ impl RigidBody {
     /// Use for rotating platforms, turrets, or objects fixed in space.
     #[inline]
     pub fn lock_translations(&mut self, locked: bool, wake_up: bool) {
+        self.cold_dirty = true;
         if self.is_soft_frame() {
             // A soft-frame proxy's state is derived from its cluster's particles: this
             // setter is ignored for it.
@@ -528,6 +543,7 @@ impl RigidBody {
         #[cfg(feature = "dim3")] allow_translation_z: bool,
         wake_up: bool,
     ) {
+        self.cold_dirty = true;
         if self.is_soft_frame() {
             // A soft-frame proxy's state is derived from its cluster's particles: this
             // setter is ignored for it.
@@ -576,6 +592,7 @@ impl RigidBody {
         #[cfg(feature = "dim3")] allow_translation_z: bool,
         wake_up: bool,
     ) {
+        self.cold_dirty = true;
         self.set_enabled_translations(
             allow_translation_x,
             allow_translation_y,
@@ -621,6 +638,7 @@ impl RigidBody {
     /// for projectiles that must not tunnel through other moving bodies. A bullet never
     /// sweeps another bullet, so two bullets can still tunnel through each other.
     pub fn enable_ccd(&mut self, enabled: bool) {
+        self.cold_dirty = true;
         self.ccd.ccd_enabled = enabled;
     }
 
@@ -657,6 +675,7 @@ impl RigidBody {
     /// [`RigidBody::enable_ccd`] since it relies on predictive constraints instead of
     /// shape-cast and substeps.
     pub fn set_soft_ccd_prediction(&mut self, prediction_distance: Real) {
+        self.cold_dirty = true;
         self.ccd.soft_ccd_prediction = prediction_distance;
     }
 
@@ -673,6 +692,7 @@ impl RigidBody {
     /// By default angular velocity is clamped each substep to ~45°/step to keep CCD reliable;
     /// pass `true` for bodies that must spin fast, e.g. wheels.
     pub fn set_allow_fast_rotation(&mut self, allow: bool) {
+        self.cold_dirty = true;
         self.ccd.allow_fast_rotation = allow;
     }
 
@@ -726,6 +746,7 @@ impl RigidBody {
     /// Updated automatically at next physics step or call `recompute_mass_properties_from_colliders()`.
     #[inline]
     pub fn set_additional_mass(&mut self, additional_mass: Real, wake_up: bool) {
+        self.cold_dirty = true;
         if self.is_soft_frame() {
             // A soft-frame proxy's state is derived from its cluster's particles: this
             // setter is ignored for it.
@@ -755,6 +776,7 @@ impl RigidBody {
     /// put to sleep because it did not move for a while.
     #[inline]
     pub fn set_additional_mass_properties(&mut self, props: MassProperties, wake_up: bool) {
+        self.cold_dirty = true;
         if self.is_soft_frame() {
             // A soft-frame proxy's state is derived from its cluster's particles: this
             // setter is ignored for it.
@@ -886,6 +908,7 @@ impl RigidBody {
     /// bodies[body].set_gravity_scale(2.0, true);  // Extra heavy
     /// ```
     pub fn set_gravity_scale(&mut self, scale: Real, wake_up: bool) {
+        self.cold_dirty = true;
         if self.is_soft_frame() {
             // A soft-frame proxy's state is derived from its cluster's particles: this
             // setter is ignored for it.
@@ -908,6 +931,7 @@ impl RigidBody {
 
     /// The dominance group of this rigid-body.
     pub fn set_dominance_group(&mut self, dominance: i8) {
+        self.cold_dirty = true;
         if self.dominance.0 != dominance {
             self.changes.insert(RigidBodyChanges::DOMINANCE);
             self.dominance.0 = dominance
@@ -1160,6 +1184,7 @@ impl RigidBody {
     /// A non-finite or negative cap is rejected (the previous cap is kept): a negative
     /// cap would flip the velocity direction in [`RigidBodyVelocity::clamp_magnitude`].
     pub fn set_max_linvel(&mut self, max_linvel: Option<Real>) {
+        self.cold_dirty = true;
         if max_linvel.is_some_and(|v| !v.is_finite() || v < 0.0) {
             return;
         }
@@ -1175,6 +1200,7 @@ impl RigidBody {
     /// A non-finite or negative component is rejected (the previous cap is kept).
     #[cfg(feature = "dim2")]
     pub fn set_max_angvel(&mut self, max_angvel: Option<Real>) {
+        self.cold_dirty = true;
         if max_angvel.is_some_and(|v| !v.is_finite() || v < 0.0) {
             return;
         }
@@ -1188,6 +1214,7 @@ impl RigidBody {
     /// A non-finite or negative component is rejected (the previous cap is kept).
     #[cfg(feature = "dim3")]
     pub fn set_max_angvel(&mut self, max_angvel: Option<AngVector>) {
+        self.cold_dirty = true;
         if max_angvel.is_some_and(|v| !v.is_finite() || v.x < 0.0 || v.y < 0.0 || v.z < 0.0) {
             return;
         }
@@ -1783,6 +1810,7 @@ impl RigidBody {
     /// **Default**: Enabled. Disabling it saves a slight performance overhead.
     #[cfg(feature = "dim3")]
     pub fn enable_gyroscopic_forces(&mut self, enabled: bool) {
+        self.cold_dirty = true;
         self.forces.gyroscopic_forces_enabled = enabled;
     }
 }

@@ -100,6 +100,13 @@ impl ColliderSet {
     /// Should not be used if this [`ColliderSet`] will be used with a
     /// [`PhysicsPipeline`](crate::pipeline::PhysicsPipeline), which handles
     /// broadphase updates automatically.
+    /// Clear the host-visible cold-data dirty flags after publishing them.
+    pub fn clear_all_cold_dirty(&mut self) {
+        for (_, collider) in self.colliders.iter_mut() {
+            collider.cold_dirty = false;
+        }
+    }
+
     pub fn take_removed(&mut self) -> Vec<ColliderHandle> {
         core::mem::take(&mut self.removed_colliders)
     }

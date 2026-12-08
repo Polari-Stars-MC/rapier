@@ -132,6 +132,13 @@ impl RigidBodySet {
     }
 
     /// Call only after the host has synchronized its spatial index.
+    /// Clear the host-visible cold-data dirty flags after publishing them.
+    pub fn clear_all_cold_dirty(&mut self) {
+        for (_, body) in self.bodies.iter_mut() {
+            body.cold_dirty = false;
+        }
+    }
+
     pub fn clear_spatial_changes(&mut self) {
         if let Some(changes) = &mut self.spatial_changes {
             changes.clear();
