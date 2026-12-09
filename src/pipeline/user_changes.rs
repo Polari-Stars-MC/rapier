@@ -182,6 +182,7 @@ pub(crate) fn handle_user_changes_to_rigid_bodies(
                     rb.body_type,
                     &rb.pos.position,
                 );
+                rb.cold_dirty = true;
             }
 
             rb.activation = activation;

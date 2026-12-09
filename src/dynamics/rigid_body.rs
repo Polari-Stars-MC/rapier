@@ -726,6 +726,7 @@ impl RigidBody {
             self.body_type,
             &self.pos.position,
         );
+        self.cold_dirty = true;
     }
 
     /// Adds extra mass on top of collider-computed mass.
